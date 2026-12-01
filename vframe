@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export LC_NUMERIC=C
+
+# vframe — video frame extraction tool
+# Pull frames from video at timestamps, optionally crop into bands and sharpen.
+# Generic: knows nothing about where it lives. Takes a video, a timestamp, flags.
+#
+# Containment: every output path is built by safe_outdir and written by
+# run_ffmpeg. Nothing is written outside <output_dir>/<video_stem>/<seconds>/,
+# there are no temp files, and ffmpeg never reads the caller's stdin.
+
+VFRAME_OUTPUT_DIR="${VFRAME_OUTPUT_DIR:-}"
+VFRAME_QUALITY="${VFRAME_QUALITY:-2}"
+VFRAME_SHARPEN="${VFRAME_SHARPEN:-unsharp=5:5:1.0:5:5:0.5}"
+
+# --- helpers ---
+
+die() { printf 'vframe: %s\n' "$1" >&2; exit 1; }
+
+# need FLAG [VALUE...] — a value-taking flag must be followed by a value
+# that is non-empty and is not itself a flag.
+need() {
+    [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "${1:-flag} needs a value"
+}
+
+usage() {
+    cat <<'HELP'
+vframe — video frame extraction tool
+
+Usage:
+  vframe frame  <video> <timestamp> [flags]                 Pull one frame
+  vframe frames <video> <start> <end> <every> [flags]       Pull frames at interval
+  vframe crop   <video> <timestamp> <x> <y> [flags]         Point crop around (x,y)
+  vframe help                                               This message
+
+Flags (all commands):
+  -o, --output-dir DIR       Output root. Required: pass -o or set
+                             VFRAME_OUTPUT_DIR. Must be a local path.
+  -q, --quality N            JPEG quality 1-31, lower=better (default: 2)
+
+Flags (frame/frames):
+  -b, --bands [T:M:B]        Enable band cropping. Optional ratio (default: 30:40:30)
+                             Each band must be > 0 and the three must sum to 100
+  -s, --sharpen BAND         Sharpen a band: full, far, center, near (repeatable)
+  --sharpen-filter FILTER    Custom ffmpeg filter; a single unsharp filter only
+                             (default: unsharp=5:5:1.0:5:5:0.5)
+
+Flags (crop):
+  --size WxH                 Crop box size (default: 400x300)
+  -s, --sharpen              Sharpen the crop
+  --sharpen-filter FILTER    As above
+
+Timestamps:
+  Accepts seconds (42.5), MM:SS (1:23), or HH:MM:SS (1:02:33)
+
+Output structure:
+  <output_dir>/<video_stem>/<seconds>/
+    full.jpg                 Whole frame    (frame/frames)
+    far.jpg                  Top band       (only with --bands)
+    center.jpg               Middle band    (only with --bands)
+    near.jpg                 Bottom band    (only with --bands)
+    crop-<x>x<y>-WxH.jpg    Point crop     (only with crop command)
+  <seconds> is the timestamp normalized to seconds with 3 decimals, so
+  5, 0:05 and 5.000 all land in 5.000/ in every command.
+
+Environment:
+  VFRAME_OUTPUT_DIR          Output root (required unless -o is given)
+  VFRAME_QUALITY             Default JPEG quality
+  VFRAME_SHARPEN             Default unsharp filter
+
+Notes:
+  - Files are written mode 0600, directories 0700
+  - crop pulls straight from the video (never reuses full.jpg) and writes
+    only the crop file; the box is clamped to the frame edges
+  - Video names that would make an unsafe directory (empty, dot-leading,
+    containing / or control characters) are refused: rename the file
+  - Warns on variable framerate (common with phone/gimbal footage)
+  - Seeks before input (-ss before -i) for speed
+  - Uses -accurate_seek for frame-honest timestamps
+HELP
+}
+
+# Normalize timestamp to seconds, always as N.NNN
+ts_to_seconds() {
+    local ts="$1"
+    if [[ "$ts" =~ ^([0-9]+(\.[0-9]+)?)$ ]]; then
+        awk -v s="${BASH_REMATCH[1]}" 'BEGIN { printf "%.3f", s }'
+    elif [[ "$ts" =~ ^([0-9]+):([0-9]+(\.[0-9]+)?)$ ]]; then
+        awk -v m="${BASH_REMATCH[1]}" -v s="${BASH_REMATCH[2]}" \
+            'BEGIN { printf "%.3f", m*60 + s }'
+    elif [[ "$ts" =~ ^([0-9]+):([0-9]+):([0-9]+(\.[0-9]+)?)$ ]]; then
+        awk -v h="${BASH_REMATCH[1]}" -v m="${BASH_REMATCH[2]}" -v s="${BASH_REMATCH[3]}" \
+            'BEGIN { printf "%.3f", h*3600 + m*60 + s }'
+    else
+        die "bad timestamp: $ts (expected seconds, MM:SS, or HH:MM:SS)"
+    fi
+}
+
+# The single choke point: every output directory is built here and nowhere
+# else. Args: output_root video ts_sec (ts_sec already normalized to N.NNN).
+# Prints <root>/<stem>/<ts_sec>. Call on its own assignment line so a die
+# propagates through set -e.
+safe_outdir() {
+    local root="$1" video="$2" ts_sec="$3" stem
+    local url_re='^[A-Za-z][A-Za-z0-9+.-]*:'
+    local ts_re='^[0-9]+\.[0-9]{3}$'
+
+    [[ -n "$root" ]] || die "no output dir: pass -o DIR or set VFRAME_OUTPUT_DIR"
+    if [[ "$root" =~ $url_re ]]; then
+        die "output dir looks like a URL: $(printf '%q' "$root") (must be a local path; use ./ for a relative dir with a colon)"
+    fi
+    while [[ "$root" == */ && "$root" != / ]]; do root="${root%/}"; done
+    [[ "$root" == /* ]] || root="./$root"
+
+    stem=$(basename -- "$video")
+    stem="${stem%.*}"
+    if [[ -z "$stem" || "$stem" == .* || "$stem" == */* || "$stem" == *[[:cntrl:]]* ]]; then
+        die "unsafe video name: $(printf '%q' "$video") (rename the file)"
+    fi
+    [[ "$ts_sec" =~ $ts_re ]] || die "internal: bad timestamp directory: $ts_sec"
+
+    printf '%s/%s/%s' "$root" "$stem" "$ts_sec"
+}
+
+check_sharpen() {
+    local re='^unsharp(=[A-Za-z0-9_.:=-]*)?$'
+    [[ "$VFRAME_SHARPEN" =~ $re ]] || die "sharpen filter must be a single unsharp filter (got: $VFRAME_SHARPEN)"
+}
+
+check_quality() {
+    [[ "$VFRAME_QUALITY" =~ ^([1-9]|[12][0-9]|3[01])$ ]] || die "quality must be 1-31 (got: $VFRAME_QUALITY)"
+}
+
+# Args: top mid bot (plain decimal integers)
+check_bands() {
+    local t="$1" m="$2" b="$3"
+    (( t > 0 && m > 0 && b > 0 )) || die "each band must be greater than 0 (got $t:$m:$b)"
+    (( t + m + b == 100 )) || die "band percentages must sum to 100 (got $(( t + m + b )))"
+}
+
+# Warn if video is variable framerate
+check_vfr() {
+    local video="$1"
+    local r_rate avg_rate
+    r_rate=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=r_frame_rate -of csv=p=0 "file:$video" 2>/dev/null) || return 0
+    avg_rate=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=avg_frame_rate -of csv=p=0 "file:$video" 2>/dev/null) || return 0
+
+    if [[ -n "$r_rate" && -n "$avg_rate" && "$r_rate" != "$avg_rate" ]]; then
+        printf 'vframe: WARNING — variable framerate detected (r=%s avg=%s)\n' \
+            "$r_rate" "$avg_rate" >&2
+        printf 'vframe: timestamps may not land on exact frames\n' >&2
+    fi
+}
+
+# Every ffmpeg call goes through here. Writes exactly one image to outpath
+# (always via the file: protocol), never reads stdin, and fails loud: a
+# nonzero exit or an empty output removes the output and dies.
+# Args: outpath what ffmpeg-args-before-output...
+run_ffmpeg() {
+    local outpath="$1" what="$2"
+    shift 2
+    mkdir -p -- "${outpath%/*}"
+    if ! ffmpeg -nostdin -hide_banner -loglevel warning "$@" \
+            -update 1 -y "file:$outpath"; then
+        rm -f -- "$outpath"; rmdir -- "${outpath%/*}" 2>/dev/null || true
+        die "ffmpeg failed: $what"
+    fi
+    if [[ ! -s "$outpath" ]]; then
+        rm -f -- "$outpath"; rmdir -- "${outpath%/*}" 2>/dev/null || true
+        die "no output written: $what"
+    fi
+}
+
+# Pull a single full-res frame straight from the video, one ffmpeg pass,
+# optionally filtered (sharpen). Args: video ts_sec outpath [filter]
+pull_full_frame() {
+    local video="$1" ts_sec="$2" outpath="$3" vf="${4:-}"
+    local vfargs=()
+    if [[ -n "$vf" ]]; then vfargs=(-vf "$vf"); fi
+    run_ffmpeg "$outpath" "frame at ${ts_sec}s in $(basename -- "$video") (past end of video?)" \
+        -accurate_seek -ss "$ts_sec" -i "file:$video" \
+        -frames:v 1 ${vfargs[@]+"${vfargs[@]}"} -q:v "$VFRAME_QUALITY"
+}
+
+# Crop a band from the full frame image
+# Args: input y_offset height outpath [sharpen]
+crop_band() {
+    local input="$1" y="$2" h="$3" outpath="$4" do_sharpen="${5:-0}"
+    local filter="crop=iw:${h}:0:${y}"
+    if [[ "$do_sharpen" == "1" ]]; then filter="${filter},${VFRAME_SHARPEN}"; fi
+
+    run_ffmpeg "$outpath" "band $(basename -- "$outpath")" \
+        -i "file:$input" -vf "$filter" -q:v "$VFRAME_QUALITY"
+}
+
+# Generate all three bands from a full frame
+generate_bands() {
+    local full="$1" outdir="$2" band_top="$3" band_mid="$4"
+    local sharpen_far="$5" sharpen_center="$6" sharpen_near="$7"
+
+    local h far_h center_h near_h center_y near_y
+    h=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=height -of csv=p=0 "file:$full")
+    [[ "$h" =~ ^[0-9]+$ ]] || die "could not read frame height from $full"
+
+    far_h=$(( h * band_top / 100 ))
+    center_h=$(( h * band_mid / 100 ))
+    near_h=$(( h - far_h - center_h ))  # remainder absorbs rounding
+    center_y=$far_h
+    near_y=$(( far_h + center_h ))
+
+    crop_band "$full" 0          "$far_h"    "$outdir/far.jpg"    "$sharpen_far"
+    crop_band "$full" "$center_y" "$center_h" "$outdir/center.jpg" "$sharpen_center"
+    crop_band "$full" "$near_y"   "$near_h"   "$outdir/near.jpg"   "$sharpen_near"
+}
+
+# --- frame command ---
+
+cmd_frame() {
+    local video="" ts_raw="" output_dir="$VFRAME_OUTPUT_DIR"
+    local do_bands=0 band_top=30 band_mid=40 band_bot=30
+    local sharpen_full=0 sharpen_far=0 sharpen_center=0 sharpen_near=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o|--output-dir) need "$@"; output_dir="$2"; shift 2 ;;
+            -q|--quality)    need "$@"; VFRAME_QUALITY="$2"; shift 2 ;;
+            -b|--bands)
+                do_bands=1; shift
+                if [[ $# -gt 0 && "$1" =~ ^[0-9]{1,3}:[0-9]{1,3}:[0-9]{1,3}$ ]]; then
+                    IFS=: read -r band_top band_mid band_bot <<< "$1"; shift
+                    band_top=$((10#$band_top)); band_mid=$((10#$band_mid)); band_bot=$((10#$band_bot))
+                fi
+                ;;
+            -s|--sharpen)
+                if [[ $# -lt 2 ]] || [[ "$2" == -* ]]; then
+                    # --sharpen with no arg: sharpen full
+                    sharpen_full=1; shift
+                else
+                    case "$2" in
+                        full)   sharpen_full=1 ;;
+                        far)    sharpen_far=1 ;;
+                        center) sharpen_center=1 ;;
+                        near)   sharpen_near=1 ;;
+                        *) die "unknown band: $2 (expected full, far, center, near)" ;;
+                    esac
+                    shift 2
+                fi
+                ;;
+            --sharpen-filter) need "$@"; VFRAME_SHARPEN="$2"; shift 2 ;;
+            -*) die "unknown flag: $1 (try: vframe help)" ;;
+            *)
+                if [[ -z "$video" ]]; then video="$1"
+                elif [[ -z "$ts_raw" ]]; then ts_raw="$1"
+                else die "unexpected argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "$video" ]] || die "usage: vframe frame <video> <timestamp> [flags]"
+    [[ -n "$ts_raw" ]] || die "usage: vframe frame <video> <timestamp> [flags]"
+    [[ -f "$video" ]] || die "video not found: $video"
+    [[ "$video" == /* ]] || video="./$video"
+    check_sharpen
+    check_quality
+    if [[ "$do_bands" == "1" ]]; then check_bands "$band_top" "$band_mid" "$band_bot"; fi
+
+    local ts_sec outdir
+    ts_sec=$(ts_to_seconds "$ts_raw")
+    outdir=$(safe_outdir "$output_dir" "$video" "$ts_sec")
+
+    check_vfr "$video"
+
+    printf 'vframe: pulling frame at %s from %s\n' "$ts_raw" "$(basename -- "$video")"
+
+    # Pull full frame, sharpened in the same pass if asked
+    local vf=""
+    if [[ "$sharpen_full" == "1" ]]; then vf="$VFRAME_SHARPEN"; fi
+    pull_full_frame "$video" "$ts_sec" "$outdir/full.jpg" "$vf"
+
+    if [[ "$do_bands" == "1" ]]; then
+        generate_bands "$outdir/full.jpg" "$outdir" \
+            "$band_top" "$band_mid" \
+            "$sharpen_far" "$sharpen_center" "$sharpen_near"
+        printf 'vframe: done → %s/\n' "$outdir"
+        printf '  full.jpg    far.jpg    center.jpg    near.jpg\n'
+    else
+        printf 'vframe: done → %s/full.jpg\n' "$outdir"
+    fi
+}
+
+# --- frames command ---
+
+cmd_frames() {
+    local video="" start_raw="" end_raw="" every=""
+    local output_dir="$VFRAME_OUTPUT_DIR"
+    local do_bands=0 band_top=30 band_mid=40 band_bot=30
+    local sharpen_full=0 sharpen_far=0 sharpen_center=0 sharpen_near=0
+    local positionals=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o|--output-dir) need "$@"; output_dir="$2"; shift 2 ;;
+            -q|--quality)    need "$@"; VFRAME_QUALITY="$2"; shift 2 ;;
+            -b|--bands)
+                do_bands=1; shift
+                if [[ $# -gt 0 && "$1" =~ ^[0-9]{1,3}:[0-9]{1,3}:[0-9]{1,3}$ ]]; then
+                    IFS=: read -r band_top band_mid band_bot <<< "$1"; shift
+                    band_top=$((10#$band_top)); band_mid=$((10#$band_mid)); band_bot=$((10#$band_bot))
+                fi
+                ;;
+            -s|--sharpen)
+                if [[ $# -lt 2 ]] || [[ "$2" == -* ]]; then
+                    sharpen_full=1; shift
+                else
+                    case "$2" in
+                        full)   sharpen_full=1 ;;
+                        far)    sharpen_far=1 ;;
+                        center) sharpen_center=1 ;;
+                        near)   sharpen_near=1 ;;
+                        *) die "unknown band: $2 (expected full, far, center, near)" ;;
+                    esac
+                    shift 2
+                fi
+                ;;
+            --sharpen-filter) need "$@"; VFRAME_SHARPEN="$2"; shift 2 ;;
+            -*) die "unknown flag: $1 (try: vframe help)" ;;
+            *) positionals+=("$1"); shift ;;
+        esac
+    done
+
+    [[ ${#positionals[@]} -eq 4 ]] || die "usage: vframe frames <video> <start> <end> <every> [flags]"
+    video="${positionals[0]}"
+    start_raw="${positionals[1]}"
+    end_raw="${positionals[2]}"
+    every="${positionals[3]}"
+
+    [[ -f "$video" ]] || die "video not found: $video"
+    [[ "$video" == /* ]] || video="./$video"
+    [[ "$every" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "bad interval: $every"
+    if (( $(awk -v e="$every" 'BEGIN { print (e < 0.001) }') )); then
+        die "interval must be at least 0.001 (got $every)"
+    fi
+    check_sharpen
+    check_quality
+    if [[ "$do_bands" == "1" ]]; then check_bands "$band_top" "$band_mid" "$band_bot"; fi
+
+    local start_sec end_sec first_outdir
+    start_sec=$(ts_to_seconds "$start_raw")
+    end_sec=$(ts_to_seconds "$end_raw")
+    if (( $(awk -v a="$start_sec" -v b="$end_sec" 'BEGIN { print (a > b) }') )); then
+        die "start ($start_raw) is after end ($end_raw)"
+    fi
+    # Fail on an unsafe output dir or video name before any work happens
+    first_outdir=$(safe_outdir "$output_dir" "$video" "$start_sec")
+
+    check_vfr "$video"
+
+    local vf=""
+    if [[ "$sharpen_full" == "1" ]]; then vf="$VFRAME_SHARPEN"; fi
+
+    local count=0 t="$start_sec"
+    while (( $(awk -v t="$t" -v e="$end_sec" 'BEGIN { print (t <= e) }') )); do
+        local outdir
+        outdir=$(safe_outdir "$output_dir" "$video" "$t")
+
+        printf 'vframe: frame at %ss\n' "$t"
+
+        pull_full_frame "$video" "$t" "$outdir/full.jpg" "$vf"
+
+        if [[ "$do_bands" == "1" ]]; then
+            generate_bands "$outdir/full.jpg" "$outdir" \
+                "$band_top" "$band_mid" \
+                "$sharpen_far" "$sharpen_center" "$sharpen_near"
+        fi
+
+        count=$((count + 1))
+        t=$(awk -v t="$t" -v e="$every" 'BEGIN { printf "%.3f", t + e }')
+    done
+
+    printf 'vframe: done — %d frames → %s/\n' "$count" "${first_outdir%/*}"
+}
+
+# --- crop command ---
+
+cmd_crop() {
+    local video="" ts_raw="" cx="" cy=""
+    local output_dir="$VFRAME_OUTPUT_DIR"
+    local crop_w=400 crop_h=300 do_sharpen=0
+    local positionals=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o|--output-dir) need "$@"; output_dir="$2"; shift 2 ;;
+            -q|--quality)    need "$@"; VFRAME_QUALITY="$2"; shift 2 ;;
+            --size)
+                need "$@"
+                if [[ "$2" =~ ^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$ ]]; then
+                    crop_w="${BASH_REMATCH[1]}"
+                    crop_h="${BASH_REMATCH[2]}"
+                else
+                    die "bad size: $2 (expected WxH, e.g. 400x300)"
+                fi
+                shift 2
+                ;;
+            -s|--sharpen)    do_sharpen=1; shift ;;
+            --sharpen-filter) need "$@"; VFRAME_SHARPEN="$2"; shift 2 ;;
+            -*) die "unknown flag: $1 (try: vframe help)" ;;
+            *) positionals+=("$1"); shift ;;
+        esac
+    done
+
+    [[ ${#positionals[@]} -eq 4 ]] || die "usage: vframe crop <video> <timestamp> <x> <y> [flags]"
+    video="${positionals[0]}"
+    ts_raw="${positionals[1]}"
+    cx="${positionals[2]}"
+    cy="${positionals[3]}"
+
+    [[ -f "$video" ]] || die "video not found: $video"
+    [[ "$video" == /* ]] || video="./$video"
+    [[ "$cx" =~ ^[0-9]{1,5}$ ]] || die "x must be a non-negative integer (got: $cx)"
+    [[ "$cy" =~ ^[0-9]{1,5}$ ]] || die "y must be a non-negative integer (got: $cy)"
+    cx=$((10#$cx)); cy=$((10#$cy))
+    check_sharpen
+    check_quality
+
+    local ts_sec outdir
+    ts_sec=$(ts_to_seconds "$ts_raw")
+    outdir=$(safe_outdir "$output_dir" "$video" "$ts_sec")
+
+    check_vfr "$video"
+
+    # The box is centered on (cx,cy) and clamped to the frame by the crop
+    # filter itself (iw/ih are the frame as ffmpeg decodes it, rotation
+    # included). A box larger than the frame makes ffmpeg fail loudly.
+    local crop_name="crop-${cx}x${cy}-${crop_w}x${crop_h}.jpg"
+    local filter="crop=${crop_w}:${crop_h}"
+    filter="${filter}:max(0\\,min(iw-ow\\,${cx}-ow/2)):max(0\\,min(ih-oh\\,${cy}-oh/2))"
+    if [[ "$do_sharpen" == "1" ]]; then filter="${filter},${VFRAME_SHARPEN}"; fi
+
+    printf 'vframe: pulling crop at %s from %s\n' "$ts_raw" "$(basename -- "$video")"
+    run_ffmpeg "$outdir/$crop_name" "crop at ${ts_sec}s in $(basename -- "$video") (past end of video, or box larger than frame?)" \
+        -accurate_seek -ss "$ts_sec" -i "file:$video" \
+        -frames:v 1 -vf "$filter" -q:v "$VFRAME_QUALITY"
+
+    printf 'vframe: crop → %s/%s\n' "$outdir" "$crop_name"
+    printf '  box: %dx%d centered on (%d,%d), clamped to the frame edges\n' \
+        "$crop_w" "$crop_h" "$cx" "$cy"
+}
+
+# --- main ---
+
+cmd="${1:-help}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+    frame)  cmd_frame  "$@" ;;
+    frames) cmd_frames "$@" ;;
+    crop)   cmd_crop   "$@" ;;
+    help|-h|--help) usage ;;
+    *) die "unknown command: $cmd (try: vframe help)" ;;
+esac
