@@ -24,8 +24,37 @@ pub struct Raw {
 /// What an engine is asked to do besides the samples and the model.
 pub struct Options<'a> {
     pub threads: usize,
-    /// A language code such as `en`, or `None` to detect it.
-    pub language: Option<&'a str>,
+    /// Called once, after the engine has listened for the language and before it transcribes, with
+    /// what it heard. `Ok` says which language to transcribe in (`None`: the engine's own choice,
+    /// for an engine that detects it when none is given);
+    /// `Err` is a refusal, and the engine stops with [`Failure::Refused`].
+    pub judge: &'a dyn Fn(&Heard) -> Result<Option<String>, String>,
+}
+
+/// One stretch of the audio (at most 30 s) whose language the engine detected.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stretch {
+    /// Where the stretch is in the audio, in milliseconds from its start.
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// The most likely language, as a code such as `en`, and how likely, 0.0 to 1.0.
+    pub code: String,
+    pub prob: f32,
+}
+
+/// What an engine could tell about the language of the audio before transcribing it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// The detected language of stretches of the audio, in order. Stretches that are silent are
+    /// not checked, so the list can be empty.
+    #[cfg_attr(not(feature = "transcribe"), allow(dead_code))]
+    Stretches(Vec<Stretch>),
+    /// The model only knows English (whisper's `.en` models), so it cannot tell.
+    #[cfg_attr(not(feature = "transcribe"), allow(dead_code))]
+    EnglishOnly,
+    /// The engine does not say which language it heard.
+    #[cfg_attr(feature = "transcribe", allow(dead_code))]
+    Unknown,
 }
 
 /// Why an engine did not produce segments.
@@ -37,6 +66,8 @@ pub enum Failure {
     Load(String),
     /// The engine failed while working.
     Run(String),
+    /// The language check refused the run (the text is the whole refusal).
+    Refused(String),
 }
 
 pub trait Transcriber {

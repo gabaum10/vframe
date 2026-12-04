@@ -22,6 +22,9 @@ extern "C" {
     fn vfw_segment(ctx: *mut Ctx, i: c_int, t0: *mut i64, t1: *mut i64, text: *mut *const c_char, no_speech: *mut f32) -> c_int;
     fn vfw_free(ctx: *mut Ctx);
     fn vfw_lang_known(code: *const c_char) -> c_int;
+    fn vfw_is_multilingual(ctx: *mut Ctx) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn vfw_detect(ctx: *mut Ctx, samples: *const f32, n_samples: c_int, n_threads: c_int, top: *mut c_char, toplen: usize, top_prob: *mut f32, err: *mut c_char, errlen: usize) -> c_int;
 }
 
 const ERRLEN: usize = 1024;
@@ -48,6 +51,15 @@ pub fn lang_known(code: &str) -> bool {
     unsafe { vfw_lang_known(c.as_ptr()) == 1 }
 }
 
+/// What language detection found in one stretch of audio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detected {
+    /// The most likely language, as a code such as `en`.
+    pub code: String,
+    /// How likely the engine thinks it is, 0.0 to 1.0.
+    pub prob: f32,
+}
+
 /// A loaded speech model.
 pub struct Engine {
     ctx: *mut Ctx,
@@ -67,6 +79,33 @@ impl Engine {
             return Err(if m.is_empty() { format!("the engine failed to load the model (code {rc})") } else { m });
         }
         Ok(Engine { ctx })
+    }
+
+    /// True if the model can detect and transcribe languages other than English. A model that
+    /// only knows English (whisper's `.en` files) cannot, and [`detect`](Engine::detect) fails on it.
+    pub fn is_multilingual(&self) -> bool {
+        // SAFETY: `self.ctx` is live.
+        unsafe { vfw_is_multilingual(self.ctx) == 1 }
+    }
+
+    /// Detect the spoken language of the first 30 seconds of `samples` (16 kHz mono).
+    pub fn detect(&mut self, samples: &[f32], threads: usize) -> Result<Detected, String> {
+        let n = c_int::try_from(samples.len().min(30 * 16_000)).unwrap_or(0);
+        let mut top = [0 as c_char; 16];
+        let mut top_prob = 0f32;
+        let mut err = [0u8; ERRLEN];
+        let threads = c_int::try_from(threads.max(1)).unwrap_or(1);
+        // SAFETY: `self.ctx` is live; `samples` is valid for `n` floats (n is at most its length);
+        // `top`, `top_prob` and `err` are valid for writes of the sizes passed; the function
+        // catches every C++ exception.
+        let rc = unsafe { vfw_detect(self.ctx, samples.as_ptr(), n, threads, top.as_mut_ptr(), top.len(), &mut top_prob, err.as_mut_ptr().cast(), ERRLEN) };
+        if rc != 0 {
+            let m = message(&err);
+            return Err(if m.is_empty() { format!("language detection failed (code {rc})") } else { m });
+        }
+        // SAFETY: on success `top` holds a NUL-terminated string.
+        let code = unsafe { CStr::from_ptr(top.as_ptr()) }.to_string_lossy().into_owned();
+        Ok(Detected { code, prob: top_prob })
     }
 
     /// Transcribe 16 kHz mono samples. `language` is a code such as `en`, or `None` to detect it.

@@ -304,6 +304,9 @@ fn external_the_language_defaults_to_detection_and_the_model_variable_is_used() 
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
         let log = fx.log();
         assert!(log.contains("[-l] [auto] [-m] [<S>/m/ggml-test.bin]"), "{log}");
+        // this engine cannot say which language it heard, and vframe says that it cannot
+        assert!(r.stderr_str().contains("vframe: detected language: not reported"), "{}", r.stderr_str());
+        assert!(!r.stderr_str().contains("warning"), "{}", r.stderr_str());
     });
 }
 
@@ -602,8 +605,14 @@ fn install_of_the_approved_model_by_download_and_by_file_then_status_and_a_trans
 
 // ----------------------------------------------------------------------- the built-in engine, for real
 
-/// A video with a spoken phrase, made with a text-to-speech program; `None` if told to skip.
+/// A video with a spoken English phrase, made with a text-to-speech program; `None` if told to skip.
 fn spoken_clip(dir: &Path, phrase: &str, silent: bool) -> Option<PathBuf> {
+    spoken_clip_in(dir, "en", phrase, silent)
+}
+
+/// [`spoken_clip`] in the espeak-ng voice `voice` (`pl` for Polish). Only espeak-ng has the
+/// non-English voices.
+fn spoken_clip_in(dir: &Path, voice: &str, phrase: &str, silent: bool) -> Option<PathBuf> {
     if std::env::var("VFRAME_SKIP_ENGINE_TESTS").as_deref() == Ok("1") || std::env::var("VFRAME_SKIP_FFMPEG_TESTS").as_deref() == Ok("1") {
         eprintln!("skipped: engine tests are switched off");
         return None;
@@ -614,11 +623,11 @@ fn spoken_clip(dir: &Path, phrase: &str, silent: bool) -> Option<PathBuf> {
     let wav = dir.join("speech.wav");
     if !silent {
         let ok = if on_path("espeak-ng") {
-            Command::new("espeak-ng").args(["-s", "130", "-w"]).arg(&wav).arg(phrase).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
-        } else if on_path("flite") {
+            Command::new("espeak-ng").args(["-v", voice, "-s", "130", "-w"]).arg(&wav).arg(phrase).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+        } else if voice == "en" && on_path("flite") {
             Command::new("flite").args(["-t", phrase, "-o"]).arg(&wav).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
         } else {
-            panic!("neither espeak-ng nor flite is on PATH (set VFRAME_SKIP_ENGINE_TESTS=1 to skip the real-engine cases on purpose)");
+            panic!("espeak-ng is not on PATH (flite for English only) (set VFRAME_SKIP_ENGINE_TESTS=1 to skip the real-engine cases on purpose)");
         };
         assert!(ok, "the text-to-speech program failed");
     }
@@ -658,6 +667,8 @@ fn real_a_spoken_phrase_is_transcribed_with_times_in_the_video() {
         let stem = cx.scratch.path("out/clip");
         let txt = fs::read_to_string(stem.join("transcript-0.000-11.000.txt")).unwrap().to_lowercase();
         assert!(txt.contains("hello") && txt.contains("test"), "transcript was {txt:?}");
+        // the language it heard is always said
+        assert!(r.stderr_str().contains("vframe: detected language: en ("), "{}", r.stderr_str());
         let srt = fs::read_to_string(stem.join("transcript-0.000-11.000.srt")).unwrap();
         assert!(srt.starts_with("1\n00:00:0"), "{srt}");
         assert!(stem.join("0.000/full.jpg").exists());
@@ -728,5 +739,133 @@ fn real_a_corrupt_or_foreign_model_file_is_refused_loudly() {
         let r = real_run(&fx, &video, &mangled, &[]);
         let any_transcript = fs::read_dir(cx.scratch.path("out/clip")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("transcript"));
         assert_eq!(r.code == Some(0), any_transcript, "exit {:?}: {}", r.code, r.stderr_str());
+    });
+}
+
+// --------------------------------------------------------------- the spoken language, for real
+
+const POLISH: &str = "Dzień dobry. Dzisiaj jest bardzo ładna pogoda, więc idziemy na spacer do parku.";
+
+/// No transcript file (or temporary) of any kind in `<out>/clip/`.
+fn no_transcript(cx: &Cx) {
+    let names: Vec<String> = fs::read_dir(cx.scratch.path("out/clip")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("transcript")).collect()).unwrap_or_default();
+    assert!(names.is_empty(), "{names:?}");
+}
+
+#[test]
+fn real_the_language_heard_is_said_and_a_polish_phrase_is_transcribed_in_polish() {
+    if !REAL_ENGINE {
+        return;
+    }
+    let Some(model) = approved_model_file() else { return };
+    case(|cx| {
+        let fx = Fx::new(cx);
+        let Some(video) = spoken_clip_in(&cx.scratch.path("real"), "pl", POLISH, false) else { return };
+        // no language asked: never refused, transcribed in what was heard, which is said on stderr
+        let r = real_run(&fx, &video, &model, &[]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        assert!(r.stderr_str().contains("vframe: detected language: pl ("), "{}", r.stderr_str());
+        let txt = fs::read_to_string(cx.scratch.path("out/clip/transcript-0.000-11.000.txt")).unwrap().to_lowercase();
+        assert!(txt.contains("dobry") || txt.contains("pogoda"), "transcript was {txt:?}");
+        // asking for the language that is spoken is fine
+        let r = real_run(&fx, &video, &model, &["--language", "pl"]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        assert!(r.stderr_str().contains("vframe: detected language: pl ("), "{}", r.stderr_str());
+        // asking for another language is refused, loudly, with no transcript: not a wrong one
+        fs::remove_dir_all(cx.scratch.path("out")).unwrap();
+        let r = real_run(&fx, &video, &model, &["--language", "en"]);
+        fail(&r, "the audio is not in en: in the stretch it checked the speech engine hears pl (");
+        assert!(r.stderr_str().contains("--language en would make a wrong transcript, so none was written"), "{}", r.stderr_str());
+        no_transcript(cx);
+        // the frames were pulled first and stay
+        assert!(cx.scratch.path("out/clip/0.000/full.jpg").exists());
+    });
+}
+
+#[test]
+fn real_english_audio_named_as_polish_is_refused_and_writes_no_transcript() {
+    if !REAL_ENGINE {
+        return;
+    }
+    let Some(model) = approved_model_file() else { return };
+    case(|cx| {
+        let fx = Fx::new(cx);
+        let Some(video) = spoken_clip(&cx.scratch.path("real"), "Hello world. This is a test of the speech engine.", false) else { return };
+        let r = real_run(&fx, &video, &model, &["--language", "pl"]);
+        fail(&r, "the audio is not in pl: in the stretch it checked the speech engine hears en (");
+        no_transcript(cx);
+    });
+}
+
+/// A recording of about a minute that switches language: English, then Polish, then English, made
+/// of synthetic speech, so the first switch falls inside the engine's first 30 seconds and the
+/// second one inside its next 30.
+fn mixed_clip(dir: &Path) -> Option<PathBuf> {
+    if std::env::var("VFRAME_SKIP_ENGINE_TESTS").as_deref() == Ok("1") || std::env::var("VFRAME_SKIP_FFMPEG_TESTS").as_deref() == Ok("1") {
+        eprintln!("skipped: engine tests are switched off");
+        return None;
+    }
+    let on_path = |n: &str| std::env::var_os("PATH").map_or(false, |p| std::env::split_paths(&p).any(|d| d.join(n).is_file()));
+    assert!(on_path("ffmpeg") && on_path("espeak-ng"), "ffmpeg and espeak-ng must be on PATH (set VFRAME_SKIP_ENGINE_TESTS=1 to skip the real-engine cases on purpose)");
+    fs::create_dir_all(dir).unwrap();
+    let parts = [
+        ("en", "Good morning. Today the weather is very nice, so we are going for a walk in the park. At the shop we bought bread, milk, eggs and some fruit for dinner. The train to Boston leaves from platform two at nine o'clock in the morning."),
+        ("pl", "Dzień dobry. Dzisiaj jest bardzo ładna pogoda, więc idziemy na spacer do parku. W sklepie kupiliśmy chleb, mleko, jajka i trochę owoców na obiad. Pociąg do Krakowa odjeżdża z peronu drugiego o godzinie dziewiątej rano. Mój brat uczy się języka angielskiego i lubi czytać książki o historii."),
+        ("en", "Please close the door when you leave the house, because it is starting to rain. My brother is learning English and likes to read books about history. Thank you very much for your help today."),
+    ];
+    let mut c = Command::new("ffmpeg");
+    c.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=5:duration=58"]);
+    for (i, (voice, text)) in parts.iter().enumerate() {
+        let wav = dir.join(format!("part{i}.wav"));
+        let ok = Command::new("espeak-ng").args(["-v", voice, "-s", "130", "-w"]).arg(&wav).arg(text).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "espeak-ng failed");
+        c.arg("-i").arg(wav);
+    }
+    let video = dir.join("clip.mp4");
+    c.args(["-filter_complex", "[1:a][2:a][3:a]concat=n=3:v=0:a=1,aresample=16000[a]", "-map", "0:v", "-map", "[a]", "-c:v", "mpeg4", "-c:a", "aac", "-t", "58", "-y"]).arg(&video);
+    assert!(c.stdin(Stdio::null()).status().expect("run ffmpeg").success(), "ffmpeg could not make the clip");
+    Some(video)
+}
+
+#[test]
+fn real_a_recording_that_switches_language_is_never_refused_for_someone_who_named_no_language() {
+    if !REAL_ENGINE {
+        return;
+    }
+    let Some(model) = approved_model_file() else { return };
+    case(|cx| {
+        let fx = Fx::new(cx);
+        let Some(video) = mixed_clip(&cx.scratch.path("real")) else { return };
+        let stem = cx.scratch.path("out/clip");
+        let span = |extra: &[&str]| {
+            let (v, o) = (video.to_str().unwrap(), fx.out.to_str().unwrap());
+            let mut a = vec!["frames", v, "0", "57.5", "1000000", "-o", o, "--transcript", "--model", model.to_str().unwrap()];
+            a.extend_from_slice(extra);
+            fx.cx.cmd().args(a.iter().map(OsString::from)).env("LC_ALL", "C").cwd(fx.cx.scratch.root()).timeout(std::time::Duration::from_secs(600)).run()
+        };
+        // no language asked: a transcript of the whole recording, and a line saying what was heard
+        let r = span(&[]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        assert!(r.stderr_str().contains("vframe: detected language: "), "{}", r.stderr_str());
+        let srt = fs::read_to_string(stem.join("transcript-0.000-57.500.srt")).unwrap();
+        let last_end = srt.lines().filter(|l| l.contains(" --> ")).last().and_then(|l| l.split(" --> ").nth(1)).unwrap().to_string();
+        assert!(last_end.starts_with("00:00:5"), "the transcript stops at {last_end}: {srt}");
+        // naming English: the English parts come out right, and nothing is refused
+        let r = span(&["--language", "en"]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        let txt = fs::read_to_string(stem.join("transcript-0.000-57.500.txt")).unwrap().to_lowercase();
+        assert!(txt.contains("weather") && txt.contains("train"), "transcript was {txt:?}");
+        // naming Polish: either the engine hears Polish somewhere and the run goes on, or it is
+        // refused with its reason and no transcript; never an empty or partial transcript
+        fs::remove_dir_all(cx.scratch.path("out")).unwrap();
+        let r = span(&["--language", "pl"]);
+        if r.code == Some(0) {
+            let txt = fs::read_to_string(stem.join("transcript-0.000-57.500.txt")).unwrap();
+            assert!(!txt.trim().is_empty());
+        } else {
+            fail(&r, "the audio is not in pl: ");
+            assert!(r.stderr_str().contains("pull each language's span as its own run"), "{}", r.stderr_str());
+            no_transcript(cx);
+        }
     });
 }

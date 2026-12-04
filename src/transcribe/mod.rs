@@ -8,6 +8,8 @@
 //!   behind a C++ shim that catches every exception, and the CPU check that must pass before it
 //!   is touched;
 //! * `external`: the `whisper-cli` program run as a subprocess (feature `transcribe-external`);
+//! * [`language`]: what is done about the spoken language (which stretches the engine listens to,
+//!   what is printed, when a `--language` is refused);
 //! * [`model`] and [`approved`]: finding and installing the speech model;
 //! * [`audio`]: ffmpeg to a pipe, 16 kHz mono samples in memory;
 //! * [`outfmt`]: the transcript formats and the all-or-nothing write;
@@ -15,11 +17,13 @@
 //!
 //! Order of a `frames --transcript` run: every refusal that can be known up front ([`preflight`])
 //! comes before anything is written; then the frames are pulled exactly as without the flag; then
-//! the transcript is made and written whole, or not at all ([`run`]).
+//! the transcript is made and written whole, or not at all ([`run`]). The language check needs the
+//! engine to listen, so it comes inside [`run`], after the frames: its refusal leaves them.
 
 pub mod approved;
 mod audio;
 mod backend;
+mod language;
 #[cfg(feature = "transcribe")]
 mod cpu;
 #[cfg(feature = "transcribe")]
@@ -315,7 +319,21 @@ pub fn run(plan: &mut Plan, stemdir: &[u8]) -> R<Vec<PathBuf>> {
         return die(&cat(&[b"no audio in ", plan.start.as_bytes(), b"..", plan.end.as_bytes(), b" of ", &name, b" (past the end of the video?). No transcript was written"]));
     }
 
-    let opts = backend::Options { threads: backend::default_threads(), language: plan.language.as_deref() };
+    // what the engine hears of the language is judged before it transcribes: the lines go to
+    // stderr, and audio that is clearly not in the language asked for stops the run
+    let model_name = plan.model.file_name().map_or_else(|| plan.model.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let (requested, start_ms) = (plan.language.clone(), plan.start_ms);
+    let judge = |heard: &backend::Heard| -> Result<Option<String>, String> {
+        let d = language::decide(heard, requested.as_deref(), &model_name, start_ms);
+        if let Some(why) = d.refusal {
+            return Err(why);
+        }
+        for l in &d.lines {
+            warn(l.as_bytes());
+        }
+        Ok(d.language)
+    };
+    let opts = backend::Options { threads: backend::default_threads(), judge: &judge };
     let raw = match plan.backend.transcribe(&plan.model, &samples, &opts) {
         Ok(r) => r,
         Err(backend::Failure::Load(why)) => {
@@ -324,6 +342,7 @@ pub fn run(plan: &mut Plan, stemdir: &[u8]) -> R<Vec<PathBuf>> {
             );
         }
         Err(backend::Failure::Run(why)) => return die(format!("the speech engine failed: {why}. No transcript was written").as_bytes()),
+        Err(backend::Failure::Refused(why)) => return die(why.as_bytes()),
     };
 
     // the audio stays until the segments are checked against it

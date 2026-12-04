@@ -153,7 +153,7 @@ Frames are written to `<dir>/<video_stem>/<seconds>/`, where `<seconds>` is the 
 - A `vframe` built with transcription: every release binary is. A build from source needs `--features transcribe` (see [From source](#from-source)); without it `--transcript` is an unknown flag.
 - `ffmpeg` and `ffprobe` on your `PATH`, as for everything else. They decode the audio, through a pipe: no audio file is written.
 - **A CPU the engine can use.** On x86-64, one with AVX2, FMA, F16C and BMI2 (Intel Haswell, 2013, or AMD Excavator, 2015, and anything newer). On a Mac, Apple Silicon. `vframe` checks before it uses the engine and, if the CPU lacks them, says which features are missing and does nothing; the frame commands run on any x86-64 CPU either way.
-- **A speech model file**, which is not part of `vframe` and is never downloaded unless you ask. `vframe model install` fetches the approved one (whisper `small.en`, q5_1: about 190 MB, English only), once, and needs `curl` for that and for nothing else. If you would rather not use `curl`, download the file yourself and install it from disk, as below.
+- **A speech model file**, which is not part of `vframe` and is never downloaded unless you ask. `vframe model install` fetches the approved one (whisper `small`, quantized to q8_0: 264,464,607 bytes, about 264 MB; multilingual: it detects the spoken language and transcribes in many languages, English included), once, and needs `curl` for that and for nothing else. If you would rather not use `curl`, download the file yourself and install it from disk, as below.
 - Memory for the audio of the span: about 230 MB per hour of video, plus the model's own size.
 
 ### From "I have vframe" to a transcript
@@ -193,15 +193,16 @@ Download the file yourself, any way you like, and install it from disk. `vframe`
 
 | | |
 |---|---|
-| File | `ggml-small.en-q5_1.bin` |
-| Address | `https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en-q5_1.bin` |
-| SHA-256 | `bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30` |
+| File | `ggml-small-q8_0.bin` |
+| Address | `https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q8_0.bin` |
+| SHA-256 | `49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f` |
+| Size | 264,464,607 bytes |
 
 ```bash
-vframe model install --from ~/Downloads/ggml-small.en-q5_1.bin
+vframe model install --from ~/Downloads/ggml-small-q8_0.bin
 ```
 
-A file with any other hash is refused and nothing is installed. To use a different whisper.cpp `ggml` model for one run, point `--model PATH` (or `VFRAME_WHISPER_MODEL`) at it; `vframe` does not check those files against anything.
+A file with any other hash is refused and nothing is installed. To use a different whisper.cpp `ggml` model for one run, point `--model PATH` (or `VFRAME_WHISPER_MODEL`) at it; `vframe` does not check those files against anything. If that model is one of whisper's English-only `.en` files, `vframe` says so: see [Languages](#languages).
 
 ### What you get
 
@@ -212,7 +213,33 @@ out/clip/transcript-0.000-10.000.srt    the same, as SubRip, with times
 
 The times are times in the video (a span that starts at `1:00` has its first words near `00:01:00`), the same clock as the frame directories. The frames are pulled first, exactly as without the flag, and then the transcript.
 
-`--language CODE` names the spoken language (`en`, `de`, ...); by default the engine detects it, and a model that only knows English always uses `en`. A code the engine does not know is refused before anything is written.
+`--language CODE` names the spoken language (`en`, `pl`, `de`, ...); by default `vframe` detects it. A code the engine does not know is refused before anything is written. What happens with languages is the next section.
+
+### Languages
+
+The approved model is multilingual: it detects the spoken language and transcribes in many languages, English included (`--language` takes any code whisper.cpp knows). It is a `small` model, quantized to q8_0, and what it gets right in one language says little about another.
+
+Before it transcribes, `vframe` has the model listen for the language, in stretches of up to 30 seconds (at most 12 of them, spread evenly over the span; silent ones are skipped; about two seconds each on the machine this was measured on), and **always says what it heard**, in one line on stderr:
+
+```
+vframe: detected language: pl (94% sure; 1 stretch checked)
+```
+
+- **With no `--language`, `vframe` never refuses on language.** It transcribes in the language most of the checked stretches sound like (the surer one on a tie), and says which. If the stretches disagree, or the model is not sure of them (under 70%), it adds a warning or a note saying so.
+- **With `--language X`, it refuses audio that is clearly in another language, and writes no transcript.** "Clearly" is: in every stretch checked, the language the model thinks most likely is not X, and it is at least 50% sure. The refusal says what the model heard, exits `1`, and leaves the frames, instead of returning a transcript in the wrong language. If the model is unsure, or some stretch is X, it is not a refusal: the run goes on in X as asked, with a warning on stderr for the stretches that did not sound like X.
+- **A model that only knows English** (whisper's `.en` files, which `--model` can point at) cannot tell languages apart, so there is nothing to check: `vframe` warns on stderr that the model is English-only and that speech in any other language will come out wrong, and transcribes as English. `--language` naming anything but `en` is refused for such a model, because it cannot do it.
+
+**A run transcribes in one language, so a recording that switches language is not transcribed properly in both.** The engine is given one language for the whole run. Speech in the other language is not dropped: it comes out translated into the run's language, loosely and often wrongly, or as misheard sounds. The engine does not follow the switch. Measured with synthetic speech (a text-to-speech voice): one recording of 58 seconds, English for 17 seconds, then Polish for 26, then English for 14, so that the first switch falls inside the first 30-second window and the second inside the next:
+
+| `--language` | What `vframe` did | The transcript |
+|---|---|---|
+| none | heard English in both stretches (60% to 69% sure), said it was not sure, transcribed as English | All 58 seconds are covered. The English parts are right. The Polish part is English that is a loose, partly wrong translation ("The train to Krakow is leaving from Peron on the second hour of the ninth morning"). |
+| `en` | the same | the same transcript |
+| `pl` | refused: it heard English in both stretches, and no transcript was written | The engine on its own, told `pl`, covers all 58 seconds too: the Polish part is right apart from misrecognized words, and the English parts become Polish that is a loose, partly wrong translation ("Dzisiaj jest bardzo mięso" for a sentence about the weather). |
+
+So a recording that switches language is never refused for someone who named no language, and the transcript's language is the one most of it sounds like, but only that language's parts can be trusted. To get each language right, pull each language's span as its own run, with its own `--language`, and join the results yourself. The Polish span of the same recording, run alone, was heard as Polish (83% sure) and transcribed in Polish; the same span with `--language en` was refused. Cut across a switch (the first 29.5 seconds, which end in Polish), the Polish came out as English-looking sounds ("Yen dobre" for "Dzień dobry"), and `--language pl` was refused because the model heard English there too (77% sure). How the other language comes out, translated or as misheard sounds, depends on where the 30-second windows fall, and nothing here promises which.
+
+**What this does not promise.** The Polish results above came from a synthetic voice and contained misspellings and misheard words even so, so nothing here promises accuracy on real speech in a noisy room, in Polish or any other language. The language check is the model's own guess from at most 30 seconds at a time. It can be unsure (the line says how sure) and it can be wrong, and speech in a noisy room, or music, may be heard as a language other than the one spoken. The check refuses only when it is at least 50% sure of another language in every stretch, so an unsure model lets a wrong `--language` through rather than refuse a right one.
 
 ### A transcript of the whole video
 
@@ -237,6 +264,7 @@ It fails loudly and never leaves a partial or empty transcript behind. Each of t
 - `ffmpeg` or `ffprobe` missing, or a video with no audio stream (refused before anything is written);
 - a CPU without the features above (refused before anything is written);
 - a span that is silent or in which no speech is recognized: an empty transcript is never written;
+- a `--language` that the audio is clearly not in (see [Languages](#languages)), or a `--language` other than English with an English-only model;
 - an engine that repeats itself (the same text three times in a row), which is what a speech engine does when it loses its place in a long recording: the transcript would be wrong, so none is written. Pull a shorter span around it, or a different model.
 
 Two things are not failures but are said on stderr, because the transcript is still written and may be incomplete:

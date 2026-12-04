@@ -10,6 +10,8 @@
 // of at most `errlen` bytes on failure):
 //   vfw_init      load a model file
 //   vfw_lang_known   1 if a language code is one the engine knows, else 0
+//   vfw_is_multilingual   1 if the loaded model can detect and transcribe other languages than English
+//   vfw_detect    detect the spoken language of (the first 30 s of) the samples
 //   vfw_run       transcribe 16 kHz mono float samples
 //   vfw_n_segments / vfw_segment   read the result
 //   vfw_free      release the model
@@ -191,6 +193,55 @@ int vfw_lang_known(const char * code) {
     } catch (...) {
         return 0;
     }
+}
+
+// 1 if the model can work in more than one language, 0 if it only knows English (whisper's `.en`
+// models).
+int vfw_is_multilingual(vfw_ctx * h) {
+    try {
+        return h != nullptr && whisper_is_multilingual(h->ctx) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Detect the spoken language of `samples`, at most the first 30 s of them (whisper's own language
+// detection: one pass of the encoder and one step of the decoder). `top` receives the code of the
+// most likely language (NUL-terminated, at most `toplen` bytes, which must be at least 8) and
+// `top_prob` its probability. Fails (code 1) on a model that only knows English: it has no
+// language to detect.
+int vfw_detect(vfw_ctx * h, const float * samples, int n_samples, int n_threads, char * top, size_t toplen, float * top_prob, char * err, size_t errlen) {
+    return guarded(err, errlen, [&]() -> int {
+        if (h == nullptr || samples == nullptr || n_samples <= 0 || top == nullptr || toplen < 8 || top_prob == nullptr) {
+            put_error(err, errlen, "bad arguments");
+            return 3;
+        }
+        if (!whisper_is_multilingual(h->ctx)) {
+            put_error(err, errlen, "the model only knows English: it cannot detect a language");
+            return 1;
+        }
+        take_last_error();
+        if (whisper_pcm_to_mel(h->ctx, samples, n_samples, n_threads > 0 ? n_threads : 1) != 0) {
+            std::string why = take_last_error();
+            put_error(err, errlen, why.empty() ? std::string("the engine could not read the audio for language detection") : why);
+            return 1;
+        }
+        std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+        int id = whisper_lang_auto_detect(h->ctx, 0, n_threads > 0 ? n_threads : 1, probs.data());
+        if (id < 0) {
+            std::string why = take_last_error();
+            put_error(err, errlen, why.empty() ? std::string("language detection failed (code ") + std::to_string(id) + ")" : why);
+            return 1;
+        }
+        const char * code = whisper_lang_str(id);
+        if (code == nullptr || strlen(code) >= toplen) {
+            put_error(err, errlen, "language detection returned an unusable code");
+            return 1;
+        }
+        memcpy(top, code, strlen(code) + 1);
+        *top_prob = probs[id];
+        return 0;
+    });
 }
 
 // `language` is a two-letter code or NULL/"auto". A model that only knows English always runs as

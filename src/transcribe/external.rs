@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::backend::{Failure, Options, Raw, Transcriber};
+use super::backend::{Failure, Heard, Options, Raw, Transcriber};
 
 pub struct External {
     program: String,
@@ -116,11 +116,13 @@ impl Transcriber for External {
     }
 
     fn transcribe(&mut self, model: &Path, samples: &[f32], opts: &Options) -> Result<Vec<Raw>, Failure> {
+        // whisper-cli does not say which language it heard, so there is nothing to check
+        let language = (opts.judge)(&Heard::Unknown).map_err(Failure::Refused)?;
         let mut child = Command::new(&self.program)
             .args(["-np", "-osrt", "-t"])
             .arg(opts.threads.to_string())
             .arg("-l")
-            .arg(opts.language.unwrap_or("auto"))
+            .arg(language.as_deref().unwrap_or("auto"))
             .arg("-m")
             .arg(model)
             .args(["-f", "-"])

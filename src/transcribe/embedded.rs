@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use super::backend::{Failure, Options, Raw, Transcriber};
-use super::{cpu, engine};
+use super::backend::{Failure, Heard, Options, Raw, Stretch, Transcriber};
+use super::{audio, cpu, engine, language, peak, SILENCE_PEAK};
 
 pub struct Embedded;
 
@@ -36,7 +36,25 @@ impl Transcriber for Embedded {
 
     fn transcribe(&mut self, model: &Path, samples: &[f32], opts: &Options) -> Result<Vec<Raw>, Failure> {
         let mut e = engine::Engine::load(model).map_err(Failure::Load)?;
-        e.run(samples, opts.threads, opts.language, Some(on_progress)).map_err(Failure::Run)?;
+        // Listen for the language first, by whisper's own detection, one stretch at a time. The
+        // run uses the language decided from that, never the engine's own guess: on a recording
+        // that switched language, the engine's own detection run lost the English at its start.
+        let heard = if e.is_multilingual() {
+            let per_ms = audio::SAMPLE_RATE / 1000;
+            let mut stretches = Vec::new();
+            for (a, b) in language::stretches(samples.len()) {
+                if peak(&samples[a..b]) < SILENCE_PEAK {
+                    continue;
+                }
+                let d = e.detect(&samples[a..b], opts.threads).map_err(Failure::Run)?;
+                stretches.push(Stretch { start_ms: (a / per_ms) as u64, end_ms: (b / per_ms) as u64, code: d.code, prob: d.prob });
+            }
+            Heard::Stretches(stretches)
+        } else {
+            Heard::EnglishOnly
+        };
+        let lang = (opts.judge)(&heard).map_err(Failure::Refused)?;
+        e.run(samples, opts.threads, lang.as_deref(), Some(on_progress)).map_err(Failure::Run)?;
         Ok(e.segments().into_iter().map(|r| Raw { t0_cs: r.t0_cs, t1_cs: r.t1_cs, text: r.text, no_speech: r.no_speech }).collect())
     }
 }

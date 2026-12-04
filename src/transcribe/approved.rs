@@ -3,20 +3,21 @@
 //! Everything about the approved model is in this file: change the four constants together, and
 //! nothing else. The hash must be the publisher's own checksum for exactly the file at the URL.
 //!
-//! The approved model is whisper's `small.en`, quantized to q5_1 (about 190 MB, English only).
-//! It was chosen as the smallest model that stays usable on speech in a noisy room.
+//! The approved model is whisper's multilingual `small`, quantized to q8_0 (about 264 MB). It
+//! detects the spoken language and transcribes in many languages, English included; whisper's
+//! English-only `.en` models do neither, and vframe says so when one is used.
 
 /// The file name the model is installed under, inside the per-user model directory.
-pub const MODEL_FILE: &str = "ggml-small.en-q5_1.bin";
+pub const MODEL_FILE: &str = "ggml-small-q8_0.bin";
 
 /// Where `vframe model install` fetches it from. Must be an `https` URL.
-pub const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en-q5_1.bin";
+pub const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q8_0.bin";
 
 /// The model's SHA-256, lower-case hex, from the publisher's own listing of the file.
-pub const MODEL_SHA256: &str = "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30";
+pub const MODEL_SHA256: &str = "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f";
 
 /// The model's exact size in bytes. A download is refused if it is longer than this.
-pub const MODEL_BYTES: u64 = 190_098_681;
+pub const MODEL_BYTES: u64 = 264_464_607;
 
 #[cfg(test)]
 mod tests {

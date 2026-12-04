@@ -12,8 +12,12 @@ Flags (frames, with --transcript):
                              frames, as plain text and as SRT. Needs <end> after
                              <start>, a video with an audio stream, and the model
   --model PATH               Use this whisper.cpp ggml model file for this run
-  --language CODE            Spoken language, such as en or de (default: detect it;
-                             a model that only knows English always uses en)
+  --language CODE            Spoken language, such as en or de (default: detect it).
+                             vframe always says on stderr which language it heard.
+                             With a code, audio that is clearly in another language
+                             is refused; without one, nothing is refused on language.
+                             A model that only knows English always uses en, warns,
+                             and refuses any other code
 
 Transcript output:
   <output_dir>/<video_stem>/transcript-<start>-<end>.txt    one line per segment
@@ -36,4 +40,7 @@ Transcription rules:
     error and writes no transcript. A stretch of 15 seconds or more with sound
     in it and no recognized speech is a warning on stderr, as is a span that
     runs past the end of the audio; the transcript is still written
+  - A run transcribes in one language. In a recording that switches language,
+    speech in the other language is translated into it or comes out wrong:
+    transcribe each language's span on its own, with its own --language
   - The audio is decoded by ffmpeg through a pipe; no audio file is written
