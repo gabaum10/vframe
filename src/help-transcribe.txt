@@ -37,10 +37,12 @@ Transcription rules:
     no recognized speech, is an error and writes no transcript file. The frames
     are still pulled first
   - An engine that repeats itself (three identical segments in a row) is an
-    error and writes no transcript. A stretch of 15 seconds or more with sound
-    in it and no recognized speech is a warning on stderr, as is a span that
-    runs past the end of the audio; the transcript is still written
+    error and writes no transcript. A stretch of 3 seconds or more with sound
+    in it and no recognized speech is a warning on stderr (it names the
+    times), as is a span that runs past the end of the audio; the transcript
+    is still written
   - A run transcribes in one language. In a recording that switches language,
-    speech in the other language is translated into it or comes out wrong:
-    transcribe each language's span on its own, with its own --language
+    speech in the other language is translated into it, comes out wrong, or
+    is dropped (that is the warning above): transcribe each language's span on
+    its own, with its own --language
   - The audio is decoded by ffmpeg through a pipe; no audio file is written

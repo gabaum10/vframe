@@ -394,12 +394,36 @@ fn external_a_long_stretch_with_sound_and_no_speech_warns_and_still_writes_the_t
         let one = "1\n00:00:00,000 --> 00:00:02,000\n Hello there.\n\n";
         let r = fx.vf(&["frames", &v, "0", "40", "40", "-o", &o, "--transcript", "--model", m.to_str().unwrap()]).env("STUB_AUDIO_BYTES", "1280000").env("STUB_SRT", fx.srt(one)).run();
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
-        assert!(r.stderr_str().contains("vframe: warning: no speech recognized in 2.000..40.000 although there is sound there; the transcript may be missing words in that stretch"), "{}", r.stderr_str());
+        assert!(r.stderr_str().contains("vframe: warning: no speech recognized in 2.000..40.000 although there is sound there; the transcript may be missing words in that stretch. If the recording switches language, run that span on its own with its own --language"), "{}", r.stderr_str());
         assert_eq!(fs::read_to_string(fx.stem().join("transcript-0.000-40.000.txt")).unwrap(), "Hello there.\n");
         // the same speech over a stretch that is short enough says nothing
         let r = fx.transcribe(&["--model", m.to_str().unwrap()]).env("STUB_SRT", fx.srt(one)).run();
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
         assert!(!r.stderr_str().contains("warning"), "{}", r.stderr_str());
+    });
+}
+
+#[test]
+fn external_a_gap_of_a_few_seconds_warns_and_a_shorter_one_does_not() {
+    external_only(|cx| {
+        let fx = Fx::new(cx);
+        let m = fx.model();
+        let v = fx.video.to_str().unwrap().to_string();
+        let o = fx.out.to_str().unwrap().to_string();
+        let run = |srt: &str, bytes: &str| fx.vf(&["frames", &v, "0", "10", "100", "-o", &o, "--transcript", "--model", m.to_str().unwrap()]).env("STUB_AUDIO_BYTES", bytes).env("STUB_SRT", fx.srt(srt)).run();
+        // 10 s of loud audio, words at 0..2 s and at 6..8 s: a gap of 4 s between them, and 2 s after
+        let both = "1\n00:00:00,000 --> 00:00:02,000\n First.\n\n2\n00:00:06,000 --> 00:00:08,000\n Second.\n\n";
+        let r = run(both, "320000");
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        let err = r.stderr_str();
+        assert!(err.contains("vframe: warning: no speech recognized in 2.000..6.000 although there is sound there"), "{err}");
+        assert!(!err.contains("8.000"), "the 2 s after the last words is not a gap: {err}");
+        assert_eq!(fs::read_to_string(fx.stem().join("transcript-0.000-10.000.txt")).unwrap(), "First.\nSecond.\n");
+        // words at 0..2 s and 4..6 s, then 4 s more: a gap of 2 s between them says nothing, the tail does
+        let near = "1\n00:00:00,000 --> 00:00:02,000\n First.\n\n2\n00:00:04,000 --> 00:00:06,000\n Second.\n\n";
+        let r = run(near, "320000");
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        assert!(r.stderr_str().contains("no speech recognized in 6.000..10.000 ") && !r.stderr_str().contains("2.000..4.000"), "{}", r.stderr_str());
     });
 }
 
@@ -980,5 +1004,85 @@ fn real_a_recording_that_switches_language_is_never_refused_for_someone_who_name
             assert!(r.stderr_str().contains("pull each language's span as its own run"), "{}", r.stderr_str());
             no_transcript(cx);
         }
+    });
+}
+
+/// A short recording (the length of its speech) made of one synthetic voice after another, at
+/// espeak-ng's own speaking rate:
+/// `(espeak-ng voice, text)` for each part.
+fn voices_clip(dir: &Path, parts: &[(&str, &str)]) -> Option<PathBuf> {
+    if std::env::var("VFRAME_SKIP_ENGINE_TESTS").as_deref() == Ok("1") || std::env::var("VFRAME_SKIP_FFMPEG_TESTS").as_deref() == Ok("1") {
+        eprintln!("skipped: engine tests are switched off");
+        return None;
+    }
+    let on_path = |n: &str| std::env::var_os("PATH").map_or(false, |p| std::env::split_paths(&p).any(|d| d.join(n).is_file()));
+    assert!(on_path("ffmpeg") && on_path("espeak-ng"), "ffmpeg and espeak-ng must be on PATH (set VFRAME_SKIP_ENGINE_TESTS=1 to skip the real-engine cases on purpose)");
+    fs::create_dir_all(dir).unwrap();
+    let mut c = Command::new("ffmpeg");
+    c.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=5:duration=60"]);
+    for (i, (voice, text)) in parts.iter().enumerate() {
+        let wav = dir.join(format!("part{i}.wav"));
+        let ok = Command::new("espeak-ng").args(["-v", voice, "-w"]).arg(&wav).arg(text).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "espeak-ng failed");
+        c.arg("-i").arg(wav);
+    }
+    let inputs: String = (1..=parts.len()).map(|i| format!("[{i}:a]")).collect();
+    let video = dir.join("clip.mp4");
+    c.args(["-filter_complex", &format!("{inputs}concat=n={}:v=0:a=1[a]", parts.len()), "-map", "0:v", "-map", "[a]", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", "-y"]).arg(&video);
+    assert!(c.stdin(Stdio::null()).status().expect("run ffmpeg").success(), "ffmpeg could not make the clip");
+    Some(video)
+}
+
+/// The seconds in the first `vframe: warning: no speech recognized in A..B ` line of `err`.
+fn unheard_range(err: &str) -> Option<(f64, f64)> {
+    let rest = err.split("vframe: warning: no speech recognized in ").nth(1)?;
+    let (a, rest) = rest.split_once("..")?;
+    let b: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+const ENGLISH_SENTENCE: &str = "The quick brown fox jumps over the lazy dog. Please close the door when you leave the house.";
+const POLISH_SENTENCE: &str = "Dzisiaj jest bardzo ładna pogoda, więc idziemy na spacer do parku.";
+
+#[test]
+fn real_a_short_switch_of_language_is_a_warning_that_names_the_span_and_the_english_is_still_there() {
+    if !REAL_ENGINE {
+        return;
+    }
+    let _one = one_engine_at_a_time();
+    let Some(model) = approved_model_file() else { return };
+    case(|cx| {
+        let fx = Fx::new(cx);
+        let Some(video) = voices_clip(&cx.scratch.path("real"), &[("en", ENGLISH_SENTENCE), ("pl", POLISH_SENTENCE)]) else { return };
+        let r = fx.cx.cmd().args(["frames", video.to_str().unwrap(), "0", "9.6", "100", "-o", fx.out.to_str().unwrap(), "--transcript", "--model", model.to_str().unwrap()].iter().map(OsString::from)).env("LC_ALL", "C").cwd(fx.cx.scratch.root()).timeout(std::time::Duration::from_secs(600)).run();
+        // a warning, not a refusal: the run is a success and the transcript is written
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        let txt = fs::read_to_string(cx.scratch.path("out/clip/transcript-0.000-9.600.txt")).unwrap().to_lowercase();
+        assert!(txt.contains("fox") && txt.contains("door"), "the English is in the transcript: {txt:?}");
+        // The engine, told nothing, hears English and drops the Polish; the warning names the
+        // Polish span (it starts where the English ends, near 5 s, and runs to the end of the audio)
+        // and says what to do about it.
+        let err = r.stderr_str();
+        let Some((a, b)) = unheard_range(&err) else { panic!("no warning naming a time range, though the engine heard nothing of the Polish (transcript {txt:?}): {err}\nThe drop depends on the voice and encoding (README § A short switch); if the transcript holds misheard Polish instead, the fixture moved, not the rule.") };
+        assert!((4.0..6.0).contains(&a) && b > 8.5, "the range {a}..{b} is not the Polish span, which is about 5 s to 9.5 s: {err}");
+        assert!(err.contains("If the recording switches language, run that span on its own with its own --language"), "{err}");
+    });
+}
+
+#[test]
+fn real_speech_in_one_language_says_no_warning() {
+    if !REAL_ENGINE {
+        return;
+    }
+    let _one = one_engine_at_a_time();
+    let Some(model) = approved_model_file() else { return };
+    case(|cx| {
+        let fx = Fx::new(cx);
+        let Some(video) = voices_clip(&cx.scratch.path("real"), &[("en", ENGLISH_SENTENCE), ("en", "Thank you very much for your help today. The museum is open from Tuesday to Sunday.")]) else { return };
+        let r = fx.cx.cmd().args(["frames", video.to_str().unwrap(), "0", "12", "100", "-o", fx.out.to_str().unwrap(), "--transcript", "--model", model.to_str().unwrap()].iter().map(OsString::from)).env("LC_ALL", "C").cwd(fx.cx.scratch.root()).timeout(std::time::Duration::from_secs(600)).run();
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        assert!(!r.stderr_str().contains("warning"), "{}", r.stderr_str());
+        let txt = fs::read_to_string(cx.scratch.path("out/clip/transcript-0.000-12.000.txt")).unwrap().to_lowercase();
+        assert!(txt.contains("fox") && txt.contains("museum"), "{txt:?}");
     });
 }

@@ -50,7 +50,7 @@ Then, on Linux or macOS:
 
 <!-- proof:install:begin -->
 ```bash
-version=v0.3.0
+version=v0.3.1
 target=x86_64-unknown-linux-musl     # or aarch64-apple-darwin
 base=https://github.com/gabaum10/vframe/releases/download/$version
 
@@ -243,7 +243,7 @@ The 50% and 70% lines rest on one synthetic clip, the mixed recording below; the
 
 #### A recording that switches language
 
-**A run transcribes in one language, so a recording that switches language is not transcribed properly in both.** The engine is given one language for the whole run. Speech in the other language is not dropped: it comes out translated into the run's language, loosely and often wrongly, or as misheard sounds. The engine does not follow the switch.
+**A run transcribes in one language, so a recording that switches language is not transcribed properly in both.** The engine is given one language for the whole run, and it does not follow a switch. Speech in the other language comes out translated into the run's language, loosely and often wrongly, or as misheard sounds, or, on a short stretch, it is dropped altogether: nothing of it is in the transcript. Dropped speech is the one case `vframe` can see, and it warns about it (see [A short switch](#a-short-switch-the-other-languages-span-can-be-dropped)); translated or misheard speech is text, and nothing flags it.
 
 For a recording that mixes languages, transcribe each language's span as its own run with its own `--language`, or name none and let `vframe` use the language most of the checked stretches sound like. Naming a language that is not the top language in any checked stretch is refused, even if part of the recording is in it, because forcing it would garble the rest.
 
@@ -251,18 +251,32 @@ Measured with synthetic speech (a text-to-speech voice): one recording of 58 sec
 
 | `--language` | What `vframe` did | The transcript |
 |---|---|---|
-| none | heard English in both stretches (51% to 69% sure on one machine, 59% to 69% on another machine and an earlier take of the clip: the synthetic voice changes with the espeak-ng build), said it was not sure, transcribed as English | All 58 seconds are covered. The English parts are right. The Polish part is English that is a loose, partly wrong translation ("The train to Krakow is leaving from Peron on the second hour of the ninth morning"). |
+| none | heard English in both stretches (51% to 69% sure on one machine, 59% to 69% on another machine and an earlier take of the clip: the synthetic voice changes with the espeak-ng build), said it was not sure, transcribed as English | Text runs from the first second to the last. The English parts are right. The Polish part is English that is a loose, partly wrong translation ("The train to Krakow is leaving from Peron on the second hour of the ninth morning"). |
 | `en` | the same | the same transcript |
-| `pl` | refused: it heard English in both stretches, and no transcript was written | The engine on its own, told `pl`, covers all 58 seconds too: the Polish part is right apart from misrecognized words, and the English parts become Polish that is a loose, partly wrong translation ("Dzisiaj jest bardzo mięso" for a sentence about the weather). |
+| `pl` | refused: it heard English in both stretches, and no transcript was written | The engine on its own, told `pl`, has text from the first second to the last too: the Polish part is right apart from misrecognized words, and the English parts become Polish that is a loose, partly wrong translation ("Dzisiaj jest bardzo mięso" for a sentence about the weather). |
 
 The percentages and quoted words above are from one machine; on another, with a different espeak-ng build, the same clip gave the same refusals and transcript languages, with sureness a few points to ten points different and different words in the translated parts.
 
-So a recording that switches language is never refused for someone who named no language, and the transcript's language is the one most of it sounds like, but only that language's parts can be trusted. To get each language right, pull each language's span as its own run, with its own `--language`, and join the results yourself. The Polish span of the same recording, run alone, was heard as Polish (76% to 83% sure) and transcribed in Polish; the same span with `--language en` was refused. Cut across a switch (the first 29.5 seconds, which end in Polish), the Polish came out as English-looking sounds ("Yen dobre" for "Dzień dobry"), and `--language pl` was refused because the model heard English there too (77% sure). How the other language comes out, translated or as misheard sounds, depends on where the 30-second windows fall, and nothing here promises which.
+So a recording that switches language is never refused for someone who named no language, and the transcript's language is the one most of it sounds like, but only that language's parts can be trusted, and on a short switch the other language's part may not be there at all. To get each language right, pull each language's span as its own run, with its own `--language`, and join the results yourself. The Polish span of the same recording, run alone, was heard as Polish (76% to 83% sure) and transcribed in Polish; the same span with `--language en` was refused. Cut across a switch (the first 29.5 seconds, which end in Polish), the Polish came out as English-looking sounds ("Yen dobre" for "Dzień dobry"), and `--language pl` was refused because the model heard English there too (77% sure). How the other language comes out, translated or as misheard sounds, depends on where the 30-second windows fall, and nothing here promises which.
 
 > [!WARNING]
 > **What this does not promise.** The Polish results above came from a synthetic voice and contained misspellings and misheard words even so, so nothing here promises accuracy on real speech in a noisy room, in Polish or any other language.
 >
 > The language check is the model's own guess from at most 30 seconds at a time. It mostly reflects the start of each stretch: on the recording above, 13 seconds of Polish at the end of the first stretch were heard as about 2% Polish. A switch can go unnoticed, so the switch warning is not a promise that a recording does not switch. The check can be unsure (the line says how sure) and it can be wrong, and speech in a noisy room, or music, may be heard as a language other than the one spoken. It refuses only when it is at least 50% sure of another language in every stretch, so an unsure model lets a wrong `--language` through rather than refuse a right one.
+
+#### A short switch: the other language's span can be dropped
+
+On a short recording the other language's span can vanish from the transcript, with no sign of it in the text. Measured with synthetic speech (espeak-ng's own speaking rate): an English sentence of 5.1 seconds, then a Polish sentence of 4.5 seconds, 9.6 seconds in all, with no `--language`. The engine heard English (73% sure, one stretch checked) and the transcript held only the English sentence: its one segment ended at 4.88 seconds, and nothing at all of the Polish. The same Polish span run alone with `--language pl` was transcribed in Polish. The result is not stable across encodings of the same speech: the same two sentences in another encoding of the audio came out with the Polish as misheard English-looking sounds instead, which is text, so there was nothing to warn about.
+
+`vframe` cannot tell what was said, but it can tell that there was sound where no words were recognized. So a stretch with no recognized speech is reported on stderr when it is **3 seconds or more long and has sound in it**, wherever it falls: before the first words, between two segments, or after the last, up to the end of the span. On the recording above, the run exits `0`, writes the transcript, and says:
+
+```
+vframe: warning: no speech recognized in 4.880..9.553 although there is sound there; the transcript may be missing words in that stretch. If the recording switches language, run that span on its own with its own --language
+```
+
+The times are times in the video, so they can be used as the `<start>` and `<end>` of the next run, with `--language` naming the language of that span. It is a warning, never a refusal: a recording that switches language is not refused for someone who named no language, and the transcript that was made is still written.
+
+"Has sound in it" is a loudness test and nothing more: at least one second of the stretch, counted in tenths of a second, is at about -40 dBFS RMS or louder. Silence, and a quiet room, a fan or hiss quieter than about -40 dBFS, do not warn, and neither does a click or a cough. How loud a room comes out depends on the recording: a phone or camera that turns up a quiet room can lift its noise past that line, and then it warns like any other sound. **It cannot tell speech from other sound.** Music, applause, a crowd, and loud background noise are as loud as speech and warn as well, whenever the engine writes nothing for them (with the built-in engine it wrote nothing for a synthetic chord, for pink noise and for applause-like noise, and each of them warned), so a warning means "listen to this stretch", not "words are missing". The three seconds and the loudness line are judgment calls, not measurements, and were not tuned on real recordings: three seconds is longer than the pauses between sentences of ordinary speech, and short enough for a dropped sentence of four or five seconds to count. A dropped stretch shorter than 3 seconds, or one with less than a second of sound in it (a single short word), is not reported.
 
 ### A transcript of the whole video
 
@@ -292,7 +306,7 @@ It fails loudly and never leaves a partial or empty transcript behind. Each of t
 
 Two things are not failures but are said on stderr, because the transcript is still written and may be incomplete:
 
-- `vframe: warning: no speech recognized in <a>..<b> although there is sound there`: a stretch of 15 seconds or more that has sound in it and no recognized words. It may be music or a crowd, or it may be words the engine skipped; listen to it before trusting that the transcript has everything.
+- `vframe: warning: no speech recognized in <a>..<b> although there is sound there`: a stretch of 3 seconds or more that has sound in it and no recognized words, one range per stretch, in video time. It may be music, applause or a crowd, or it may be words the engine skipped, such as a short stretch in another language than the rest; listen to it before trusting that the transcript has everything. If the recording switches language, run that span on its own with its own `--language` (see [A short switch](#a-short-switch-the-other-languages-span-can-be-dropped)).
 - `vframe: note: the audio ends at <t>s`: the span runs past the end of the audio, and the transcript covers only what is there.
 
 The transcript is written to a temporary name beside its final place and renamed only when complete; the `.txt` and `.srt` appear together or not at all. A failure after the frames were pulled leaves the frames, as a failure partway through any `frames` run does.

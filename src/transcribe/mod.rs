@@ -213,13 +213,24 @@ const SILENCE_PEAK: f32 = 0.001;
 /// the engines that report it.
 const NO_SPEECH_MAX: f32 = 0.6;
 
-/// A stretch of this many milliseconds or more with sound in it and no recognized speech is
-/// reported: an engine can silently skip a stretch of a long recording.
-const GAP_WARN_MS: u64 = 15_000;
+/// A stretch with no recognized speech is reported when it is at least this long (and has enough
+/// sound in it, below). Three seconds is longer than the pauses in ordinary speech, and
+/// short enough that a whole sentence the engine dropped (about four seconds at an
+/// ordinary pace) is caught; shorter gaps are mostly pauses and the engine's own rounding of where
+/// a segment ends.
+const GAP_WARN_MS: u64 = 3_000;
 
-/// A stretch counts as having sound in it when its loudest sample is this loud (about -30 dBFS,
-/// thirty times the silence gate): clearly more than noise floor.
-const GAP_SOUND_PEAK: f32 = SILENCE_PEAK * 30.0;
+/// Sound is measured in windows of this many milliseconds, each by its RMS level.
+const SOUND_WINDOW_MS: usize = 100;
+
+/// A window has sound in it when its RMS level is at least this (about -40 dBFS). Speech is
+/// usually 10 to 25 dB above it; a quiet room, fan or computer hiss is usually 10 dB or more below
+/// it. Level is all this looks at: it cannot tell speech from music, applause or a crowd.
+const SOUND_RMS: f32 = 0.01;
+
+/// A stretch counts as having sound in it when this many milliseconds of it, in whole windows, are
+/// loud enough. A click or a cough is not a stretch of sound; a spoken word is.
+const SOUND_MIN_MS: u64 = 1_000;
 
 /// This many consecutive segments with identical text is an engine stuck repeating itself, not
 /// speech.
@@ -229,6 +240,17 @@ fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0f32, |a, &x| a.max(x.abs()))
 }
 
+/// How many milliseconds of `samples` lie in windows of [`SOUND_WINDOW_MS`] whose RMS level is at
+/// least [`SOUND_RMS`] (a last, shorter window counts as it is).
+fn loud_ms(samples: &[f32]) -> u64 {
+    let win = SOUND_WINDOW_MS * (audio::SAMPLE_RATE / 1000);
+    samples
+        .chunks(win)
+        .filter(|w| (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt() >= SOUND_RMS)
+        .map(|w| (w.len() * 1000 / audio::SAMPLE_RATE) as u64)
+        .sum()
+}
+
 /// What the engine's segments become: the kept segments in video time, and the lines to print to
 /// stderr (without a newline) about what could not be vouched for.
 struct Assembled {
@@ -236,46 +258,59 @@ struct Assembled {
     warnings: Vec<String>,
 }
 
+/// One engine segment as a transcript segment, `base_ms` after the start of the video, or `None`
+/// for a segment that is no speech (the engine's own no-speech probability, or a sound annotation).
+fn keep(r: backend::Raw, base_ms: u64) -> Option<outfmt::Segment> {
+    let text = outfmt::clean(&r.text);
+    if outfmt::is_non_speech(&text) || r.no_speech > NO_SPEECH_MAX {
+        return None;
+    }
+    let t0 = base_ms + (r.t0_cs.max(0) as u64) * 10;
+    let t1 = (base_ms + (r.t1_cs.max(0) as u64) * 10).max(t0);
+    Some(outfmt::Segment { start_ms: t0, end_ms: t1, text })
+}
+
+/// The first place where [`REPEAT_LIMIT`] consecutive segments say the same thing, as the error
+/// that tells it.
+fn repeated(segs: &[outfmt::Segment]) -> Option<String> {
+    let w = segs.windows(REPEAT_LIMIT).find(|w| w.iter().all(|g| g.text == w[0].text))?;
+    Some(format!("the speech engine repeated itself at {}..{}; the transcript would be wrong", secs_of(w[0].start_ms), secs_of(w[REPEAT_LIMIT - 1].end_ms)))
+}
+
 /// Turn the engine's segments for the span into the transcript's segments, and check them against
 /// the audio they came from.
 ///
-/// * Segments that are no speech (the engine's own no-speech probability, or a sound annotation)
-///   are dropped.
+/// * Segments that are no speech are dropped.
 /// * Three or more consecutive kept segments with identical text are an engine loop: the result is
 ///   an error, because a transcript with a stretch repeated is wrong, and nothing says so.
-/// * A stretch of 15 s or more with sound in it and no segment is a warning, because an engine can
-///   skip a stretch.
 /// * Audio shorter than the span is a note, since the transcript then covers less than was asked.
+///
+/// The stretches with sound and no segment are [`unheard`], which the caller reports.
 fn assemble(raw: Vec<backend::Raw>, samples: &[f32], start_ms: u64, dur_ms: u64) -> Result<Assembled, String> {
-    let segs: Vec<outfmt::Segment> = raw
-        .into_iter()
-        .filter_map(|r| {
-            let text = outfmt::clean(&r.text);
-            if outfmt::is_non_speech(&text) || r.no_speech > NO_SPEECH_MAX {
-                return None;
-            }
-            let t0 = start_ms + (r.t0_cs.max(0) as u64) * 10;
-            let t1 = (start_ms + (r.t1_cs.max(0) as u64) * 10).max(t0);
-            Some(outfmt::Segment { start_ms: t0, end_ms: t1, text })
-        })
-        .collect();
-
-    if let Some(w) = segs.windows(REPEAT_LIMIT).find(|w| w.iter().all(|g| g.text == w[0].text)) {
-        return Err(format!("the speech engine repeated itself at {}..{}; the transcript would be wrong", secs_of(w[0].start_ms), secs_of(w[REPEAT_LIMIT - 1].end_ms)));
+    let segs: Vec<outfmt::Segment> = raw.into_iter().filter_map(|r| keep(r, start_ms)).collect();
+    if let Some(why) = repeated(&segs) {
+        return Err(why);
     }
-
     let mut warnings = Vec::new();
     let per_ms = audio::SAMPLE_RATE / 1000;
     let have_ms = (samples.len() / per_ms) as u64;
-    let covered_ms = have_ms.min(dur_ms);
     if samples.len() + audio::SAMPLE_RATE < (dur_ms as usize).saturating_mul(per_ms) {
         warnings.push(format!("vframe: note: the audio ends at {}s; the transcript covers {}..{}", secs_of(start_ms + have_ms), secs_of(start_ms), secs_of(start_ms + have_ms)));
     }
+    Ok(Assembled { segs, warnings })
+}
 
-    // the stretches no segment covers: before the first, between two, after the last
+/// The stretches of the span, in video time, that have sound in them and that no segment covers:
+/// before the first segment, between two, and after the last, each at least [`GAP_WARN_MS`] long
+/// and with at least [`SOUND_MIN_MS`] of sound in it.
+fn unheard(segs: &[outfmt::Segment], samples: &[f32], start_ms: u64, dur_ms: u64) -> Vec<(u64, u64)> {
+    let per_ms = audio::SAMPLE_RATE / 1000;
+    let covered_ms = ((samples.len() / per_ms) as u64).min(dur_ms);
     let mut cursor = 0u64;
     let mut gaps: Vec<(u64, u64)> = Vec::new();
-    for g in &segs {
+    let mut sorted: Vec<&outfmt::Segment> = segs.iter().collect();
+    sorted.sort_by_key(|g| g.start_ms);
+    for g in sorted {
         let (a, b) = (g.start_ms.saturating_sub(start_ms).min(covered_ms), g.end_ms.saturating_sub(start_ms).min(covered_ms));
         if a > cursor {
             gaps.push((cursor, a));
@@ -285,16 +320,23 @@ fn assemble(raw: Vec<backend::Raw>, samples: &[f32], start_ms: u64, dur_ms: u64)
     if covered_ms > cursor {
         gaps.push((cursor, covered_ms));
     }
-    for (a, b) in gaps {
-        if b - a >= GAP_WARN_MS && peak(&samples[a as usize * per_ms..b as usize * per_ms]) >= GAP_SOUND_PEAK {
-            warnings.push(format!(
-                "vframe: warning: no speech recognized in {}..{} although there is sound there; the transcript may be missing words in that stretch",
-                secs_of(start_ms + a),
-                secs_of(start_ms + b)
-            ));
-        }
+    gaps.into_iter()
+        .filter(|&(a, b)| b - a >= GAP_WARN_MS && loud_ms(&samples[a as usize * per_ms..b as usize * per_ms]) >= SOUND_MIN_MS)
+        .map(|(a, b)| (start_ms + a, start_ms + b))
+        .collect()
+}
+
+/// The warning for stretches that [`unheard`] found, or `None` if there are none.
+fn unheard_warning(gaps: &[(u64, u64)]) -> Option<String> {
+    if gaps.is_empty() {
+        return None;
     }
-    Ok(Assembled { segs, warnings })
+    let ranges: Vec<String> = gaps.iter().map(|&(a, b)| format!("{}..{}", secs_of(a), secs_of(b))).collect();
+    let (what, spans) = if gaps.len() == 1 { ("stretch", "that span") } else { ("stretches", "each of those spans") };
+    Some(format!(
+        "vframe: warning: no speech recognized in {} although there is sound there; the transcript may be missing words in that {what}. If the recording switches language, run {spans} on its own with its own --language",
+        ranges.join(", ")
+    ))
 }
 
 /// Transcribe the span of the plan and write `transcript-<start>-<end>.txt` and `.srt` into
@@ -347,14 +389,18 @@ pub fn run(plan: &mut Plan, stemdir: &[u8]) -> R<Vec<PathBuf>> {
     };
 
     // the audio stays until the segments are checked against it
-    let Assembled { segs, warnings } = match assemble(raw, &samples, plan.start_ms, plan.dur_ms) {
+    let Assembled { segs, mut warnings } = match assemble(raw, &samples, plan.start_ms, plan.dur_ms) {
         Ok(a) => a,
         Err(why) => return die(format!("{why}. No transcript was written").as_bytes()),
     };
-    drop(samples);
     if segs.is_empty() {
         return die(&cat(&[b"no speech recognized in ", plan.start.as_bytes(), b"..", plan.end.as_bytes(), b" of ", &name, b". No transcript was written"]));
     }
+
+    // what no segment covers although there is sound there is said: the transcript is written
+    // regardless, and it may be missing speech
+    warnings.extend(unheard_warning(&unheard(&segs, &samples, plan.start_ms, plan.dur_ms)));
+    drop(samples);
     for w in &warnings {
         warn(w.as_bytes());
     }
@@ -502,24 +548,128 @@ mod tests {
         assert!(assemble(dropped_between, &samples, 0, 20_000).is_err());
     }
 
+    /// What the run says about stretches with sound and no speech, for these segments.
+    fn says(raws: Vec<backend::Raw>, samples: &[f32], start_ms: u64, dur_ms: u64) -> Option<String> {
+        let a = assemble(raws, samples, start_ms, dur_ms).unwrap();
+        unheard_warning(&unheard(&a.segs, samples, start_ms, dur_ms))
+    }
+
     #[test]
-    fn a_long_stretch_with_sound_and_no_speech_is_a_warning_and_a_quiet_one_is_not() {
+    fn a_stretch_with_sound_and_no_speech_is_a_warning_that_names_the_time_and_says_what_to_do() {
         // 60 s of audio from 100 s into the video: speech 0..2 s, then sound 2..40 s with no segment
         let samples = audio_with_sound(60, &[(0, 40)]);
-        let a = assemble(vec![raw(0, 2, " Hello.", 0.0), raw(40, 42, " Again.", 0.0)], &samples, 100_000, 60_000).unwrap();
-        assert_eq!(a.warnings, vec!["vframe: warning: no speech recognized in 102.000..140.000 although there is sound there; the transcript may be missing words in that stretch".to_string()]);
-        assert_eq!(a.segs.len(), 2);
+        let w = says(vec![raw(0, 2, " Hello.", 0.0), raw(40, 42, " Again.", 0.0)], &samples, 100_000, 60_000);
+        assert_eq!(w.as_deref(), Some("vframe: warning: no speech recognized in 102.000..140.000 although there is sound there; the transcript may be missing words in that stretch. If the recording switches language, run that span on its own with its own --language"));
         // the same gaps over silence say nothing: nothing to miss
         let quiet = audio_with_sound(60, &[]);
-        assert!(assemble(vec![raw(0, 2, " Hello.", 0.0), raw(40, 42, " Again.", 0.0)], &quiet, 100_000, 60_000).unwrap().warnings.is_empty());
-        // a stretch after the last segment counts too
-        let a = assemble(vec![raw(0, 2, " Hello.", 0.0)], &audio_with_sound(60, &[(10, 60)]), 0, 60_000).unwrap();
-        assert_eq!(a.warnings.len(), 1);
-        assert!(a.warnings[0].contains("2.000..60.000"), "{:?}", a.warnings);
-        // under the limit says nothing; exactly the limit warns
+        assert_eq!(says(vec![raw(0, 2, " Hello.", 0.0), raw(40, 42, " Again.", 0.0)], &quiet, 100_000, 60_000), None);
+        // every gap counts: leading, between, trailing, and all of them are named in one warning
         let loud = audio_with_sound(30, &[(0, 30)]);
-        assert!(assemble(vec![raw(0, 2, " A.", 0.0), raw(16, 18, " B.", 0.0)], &loud, 0, 30_000).unwrap().warnings.is_empty());
-        assert_eq!(assemble(vec![raw(0, 2, " A.", 0.0), raw(17, 19, " B.", 0.0)], &loud, 0, 30_000).unwrap().warnings.len(), 1);
+        let w = says(vec![raw(4, 6, " A.", 0.0), raw(10, 12, " B.", 0.0), raw(16, 18, " C.", 0.0)], &loud, 0, 30_000).unwrap();
+        assert!(w.contains("in 0.000..4.000, 6.000..10.000, 12.000..16.000, 18.000..30.000 although"), "{w}");
+        assert!(w.contains("in that stretches") && w.contains("each of those spans"), "{w}");
+        // a stretch after the last segment counts too
+        let w = says(vec![raw(0, 2, " Hello.", 0.0)], &audio_with_sound(60, &[(10, 60)]), 0, 60_000).unwrap();
+        assert!(w.contains("2.000..60.000"), "{w}");
+        // out of order, and C nested inside A: no 4..9 gap may appear
+        let w = says(vec![raw(10, 12, " B.", 0.0), raw(0, 9, " A.", 0.0), raw(2, 4, " C.", 0.0)], &loud, 0, 30_000).unwrap();
+        assert!(w.contains("in 12.000..30.000 although"), "{w}");
+    }
+
+    #[test]
+    fn the_gap_threshold_is_three_seconds() {
+        let loud = audio_with_sound(30, &[(0, 30)]);
+        // a gap of 2.9 s says nothing; exactly 3 s warns (words at 0..1 s and after the gap)
+        let seg = |t0: i64, t1: i64| backend::Raw { t0_cs: t0, t1_cs: t1, text: " X.".into(), no_speech: 0.0 };
+        assert_eq!(says(vec![seg(0, 100), seg(390, 490)], &loud, 0, 4_900), None);
+        assert!(says(vec![seg(0, 100), seg(400, 500)], &loud, 0, 5_000).unwrap().contains("in 1.000..4.000 although"));
+    }
+
+    /// Deterministic noise in [-1, 1].
+    fn white(n: usize, seed: u64) -> Vec<f32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((x >> 33) as f32 / (1u64 << 30) as f32) - 1.0
+            })
+            .collect()
+    }
+
+    /// Pink noise (Paul Kellet's filter), scaled to `rms`.
+    fn pink(n: usize, rms: f32) -> Vec<f32> {
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
+        let v: Vec<f32> = white(n, 7)
+            .into_iter()
+            .map(|w| {
+                b0 = 0.99886 * b0 + w * 0.0555179;
+                b1 = 0.99332 * b1 + w * 0.0750759;
+                b2 = 0.96900 * b2 + w * 0.1538520;
+                b3 = 0.86650 * b3 + w * 0.3104856;
+                b4 = 0.55000 * b4 + w * 0.5329522;
+                b5 = -0.7616 * b5 - w * 0.0168980;
+                let out = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+                b6 = w * 0.115926;
+                out
+            })
+            .collect();
+        scale_to_rms(v, rms)
+    }
+
+    fn scale_to_rms(mut v: Vec<f32>, rms: f32) -> Vec<f32> {
+        let now = (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        for x in &mut v {
+            *x *= rms / now;
+        }
+        v
+    }
+
+    /// What a run says about 20 s of `sound` after one short word: the engine found a word at the
+    /// start, nothing after it.
+    fn says_about(sound: Vec<f32>) -> Option<String> {
+        says(vec![raw(0, 1, " Hello.", 0.0)], &sound, 0, 20_000)
+    }
+
+    #[test]
+    fn what_the_warning_does_and_does_not_fire_on() {
+        let n = 20 * audio::SAMPLE_RATE;
+        // silence and quiet rooms do not warn: pink noise at room level (-50 dBFS) and louder
+        // (-44 dBFS, a loud fan), hiss, and a few clicks
+        assert_eq!(says_about(vec![0.0; n]), None);
+        assert_eq!(says_about(pink(n, 0.003)), None);
+        assert_eq!(says_about(pink(n, 0.006)), None);
+        assert_eq!(says_about(scale_to_rms(white(n, 3), 0.003)), None);
+        let mut clicks = vec![0.0f32; n];
+        for t in [2usize, 6, 9, 13] {
+            clicks[t * audio::SAMPLE_RATE] = 0.9;
+        }
+        assert_eq!(says_about(clicks), None);
+        // Loud sound warns, whatever it is. Level is all this can see, so music, applause and a
+        // crowd are indistinguishable here from speech the engine skipped, and each of them warns
+        // (the README says so): a chord, applause-like bursts of noise, and pink noise at a
+        // level of loud background.
+        let chord: Vec<f32> = (0..n).map(|i| [261.63f32, 329.63, 392.0].iter().map(|f| (2.0 * std::f32::consts::PI * f * i as f32 / 16000.0).sin()).sum::<f32>() * 0.08).collect();
+        assert!(says_about(chord).is_some());
+        let noise = white(n, 11);
+        let applause: Vec<f32> = noise.iter().enumerate().map(|(i, x)| if (i / 1600) % 3 == 0 { x * 0.2 } else { x * 0.02 }).collect();
+        assert!(says_about(applause).is_some());
+        assert!(says_about(pink(n, 0.05)).is_some());
+        assert!(says_about(pink(n, 0.0125)).is_some()); // -38 dBFS sound warns
+        // a burst shorter than a second does not
+        let mut short = vec![0.0f32; n];
+        for x in &mut short[8 * audio::SAMPLE_RATE..8 * audio::SAMPLE_RATE + 14_400] {
+            *x = 0.2;
+        }
+        assert_eq!(says_about(short), None);
+        // a single loud word is a stretch of sound; a cough is not
+        let mut word = vec![0.0f32; n];
+        for x in &mut word[8 * audio::SAMPLE_RATE..9 * audio::SAMPLE_RATE] {
+            *x = 0.2;
+        }
+        assert!(says_about(word.clone()).is_some());
+        let mut cough = vec![0.0f32; n];
+        cough[8 * audio::SAMPLE_RATE..8 * audio::SAMPLE_RATE + 4000].copy_from_slice(&word[..4000]);
+        assert_eq!(says_about(cough), None);
     }
 
     #[test]

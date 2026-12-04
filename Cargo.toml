@@ -1,6 +1,6 @@
 [package]
 name = "vframe"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Extract still frames from video at timestamps or intervals, with optional band crops and sharpening (drives ffmpeg)"
