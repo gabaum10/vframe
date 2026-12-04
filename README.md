@@ -3,7 +3,7 @@
 <h1 align="center">vframe</h1>
 <p align="center"><b>Pull still frames out of video, and the words spoken over them.</b><br>
 One timestamp, an interval, three horizontal bands, or a box around a point. Sharpened if you ask. A transcript, made on your machine, if you want one.</p>
-<p align="center"><sub>One static binary · drives <code>ffmpeg</code> · speech-to-text built in · Linux x86-64 and macOS Apple Silicon · MIT</sub></p>
+<p align="center"><sub>One self-contained binary · drives <code>ffmpeg</code> · speech-to-text built in · Linux x86-64 and macOS Apple Silicon · MIT</sub></p>
 
 <p align="center"><a href="#install">Install</a> · <a href="#usage">Usage</a> · <a href="#transcription">Transcription</a> · <a href="#reference">Reference</a> · <a href="#design">Design</a></p>
 
@@ -239,7 +239,7 @@ vframe: detected language: pl (94% sure; 1 stretch checked)
 - **With `--language X`, it refuses audio that is clearly in another language, and writes no transcript.** "Clearly" is: in every stretch checked, the language the model thinks most likely is not X, and it is at least 50% sure. The refusal says what the model heard, exits `1`, and leaves the frames, instead of returning a transcript in the wrong language. If the model is unsure, or some stretch is X, it is not a refusal: the run goes on in X as asked, with a warning on stderr for the stretches that did not sound like X.
 - **A model that only knows English** (whisper's `.en` files, which `--model` can point at) cannot tell languages apart, so there is nothing to check: `vframe` warns on stderr that the model is English-only and that speech in any other language will come out wrong, and transcribes as English. `--language` naming anything but `en` is refused for such a model, because it cannot do it.
 
-The 50% and 70% lines rest on one synthetic clip, the mixed recording below; they were not tuned on real recordings.
+The 50% and 70% lines rest on one synthetic clip, the mixed recording below; they were not tuned on real recordings. On that clip the less sure stretch came out between 51% and 59%, just above the 50% line, so the `--language pl` refusal in the table is close to its edge.
 
 #### A recording that switches language
 
@@ -247,15 +247,17 @@ The 50% and 70% lines rest on one synthetic clip, the mixed recording below; the
 
 For a recording that mixes languages, transcribe each language's span as its own run with its own `--language`, or name none and let `vframe` use the language most of the checked stretches sound like. Naming a language that is not the top language in any checked stretch is refused, even if part of the recording is in it, because forcing it would garble the rest.
 
-Measured with synthetic speech (a text-to-speech voice): one recording of 58 seconds, English for 17 seconds, then Polish for 26, then English for 14, so that the first switch falls inside the first 30-second window and the second inside the next:
+Measured with synthetic speech (a text-to-speech voice): one recording of 58 seconds, English for 17 seconds, then Polish for about 26½, then English for 14, so that the first switch falls inside the first 30-second window and the second inside the next:
 
 | `--language` | What `vframe` did | The transcript |
 |---|---|---|
-| none | heard English in both stretches (59% to 69% sure), said it was not sure, transcribed as English | All 58 seconds are covered. The English parts are right. The Polish part is English that is a loose, partly wrong translation ("The train to Krakow is leaving from Peron on the second hour of the ninth morning"). |
+| none | heard English in both stretches (51% to 69% sure on one machine, 59% to 69% on another machine and an earlier take of the clip: the synthetic voice changes with the espeak-ng build), said it was not sure, transcribed as English | All 58 seconds are covered. The English parts are right. The Polish part is English that is a loose, partly wrong translation ("The train to Krakow is leaving from Peron on the second hour of the ninth morning"). |
 | `en` | the same | the same transcript |
 | `pl` | refused: it heard English in both stretches, and no transcript was written | The engine on its own, told `pl`, covers all 58 seconds too: the Polish part is right apart from misrecognized words, and the English parts become Polish that is a loose, partly wrong translation ("Dzisiaj jest bardzo mięso" for a sentence about the weather). |
 
-So a recording that switches language is never refused for someone who named no language, and the transcript's language is the one most of it sounds like, but only that language's parts can be trusted. To get each language right, pull each language's span as its own run, with its own `--language`, and join the results yourself. The Polish span of the same recording, run alone, was heard as Polish (83% sure) and transcribed in Polish; the same span with `--language en` was refused. Cut across a switch (the first 29.5 seconds, which end in Polish), the Polish came out as English-looking sounds ("Yen dobre" for "Dzień dobry"), and `--language pl` was refused because the model heard English there too (77% sure). How the other language comes out, translated or as misheard sounds, depends on where the 30-second windows fall, and nothing here promises which.
+The percentages and quoted words above are from one machine; on another, with a different espeak-ng build, the same clip gave the same refusals and transcript languages, with sureness a few points to ten points different and different words in the translated parts.
+
+So a recording that switches language is never refused for someone who named no language, and the transcript's language is the one most of it sounds like, but only that language's parts can be trusted. To get each language right, pull each language's span as its own run, with its own `--language`, and join the results yourself. The Polish span of the same recording, run alone, was heard as Polish (76% to 83% sure) and transcribed in Polish; the same span with `--language en` was refused. Cut across a switch (the first 29.5 seconds, which end in Polish), the Polish came out as English-looking sounds ("Yen dobre" for "Dzień dobry"), and `--language pl` was refused because the model heard English there too (77% sure). How the other language comes out, translated or as misheard sounds, depends on where the 30-second windows fall, and nothing here promises which.
 
 > [!WARNING]
 > **What this does not promise.** The Polish results above came from a synthetic voice and contained misspellings and misheard words even so, so nothing here promises accuracy on real speech in a noisy room, in Polish or any other language.
@@ -304,7 +306,7 @@ The transcript is written to a temporary name beside its final place and renamed
 | `-o`, `--output-dir DIR` | all | none; required unless `VFRAME_OUTPUT_DIR` is set | Output root. Must be a local path. |
 | `-q`, `--quality N` | all | `2` | JPEG quality, 1-31, lower is better. |
 | `-b`, `--bands [T:M:B]` | `frame`, `frames` | off; ratio `30:40:30` | Also write `far.jpg`, `center.jpg` and `near.jpg`. The optional ratio is three whole percentages, each above 0, summing to 100. |
-| `-s`, `--sharpen BAND` | `frame`, `frames` | off | Sharpen one piece: `full`, `far`, `center` or `near`. Repeatable. Without a band, `full`. |
+| `-s`, `--sharpen BAND` | `frame`, `frames` | off | Sharpen one piece: `full`, `far`, `center` or `near`. Repeatable. With no value (last on the line, or followed by another flag), `full`. |
 | `--sharpen-filter FILTER` | `frame`, `frames`, `crop` | `unsharp=5:5:1.0:5:5:0.5` | The sharpening filter. A single `unsharp` filter and nothing else. |
 | `--max-frames N` | `frames` | `3000` | Refuse a pull of more than N frames, before writing anything. |
 | `--transcript` | `frames` | off | Also write the transcript of `<start>..<end>`, as plain text and as SRT. Needs `<end>` after `<start>`, a video with an audio stream, and the model. |
@@ -358,7 +360,7 @@ A flag outranks its variable, and an empty variable counts as unset.
 | `1` | Every refusal and failure, with a `vframe: ...` line on stderr, every transcription failure included; `vframe model status` when the model is not installed and verified |
 | `ffprobe`'s own | `ffprobe` itself fails while reading a frame's height for `--bands` |
 | `127`, `126` | `ffprobe` cannot be found (`127`) or cannot be started (`126`) at that same step, as a shell reports it |
-| `2` | The output's `<video_stem>` directory exists but cannot be listed, as `ls` exits |
+| `2` | The output's `<video_stem>` directory exists, has no `.vframe-source` yet, and cannot be listed, as `ls` exits |
 | `141` | A write to a closed stdout pipe, as a process killed by SIGPIPE exits in a shell |
 | `129`, `130`, `143` | `vframe model install` stopped by a hangup, Ctrl-C or a terminate while fetching: the half-written file is removed, and the status is the one a shell reports for that signal |
 
@@ -374,6 +376,8 @@ A flag outranks its variable, and an empty variable counts as unset.
 - **Crop stands alone.** `crop` never reuses an existing `full.jpg`: it pulls the crop straight from the video (unsharpened unless you pass `-s`) and writes only the crop file. The box is clamped to the frame edges.
 
 ## Wrapping it
+
+It is a plain utility: it takes a video, a timestamp and flags, and writes JPEGs (and, if you ask, a transcript) where you tell it to. It knows nothing about what the video is or what you do with the frames.
 
 The tool is generic. Wrap it with your own defaults. `--bands` and `--sharpen far` are `frame`/`frames` flags only, so a wrapper that forwards `crop` must not append them:
 

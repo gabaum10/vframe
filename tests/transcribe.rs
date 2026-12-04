@@ -71,9 +71,11 @@ exit 0
 "#;
 
 /// Copies `STUB_CURL_FILE` to the file named after `--output`, fails with `STUB_CURL_EXIT`, or
-/// (`STUB_CURL_HANG`) writes part of a file and then waits.
+/// (`STUB_CURL_HANG`) writes part of a file and then waits. With `STUB_CURL_PIDFILE` it first
+/// writes its own pid there (`exec` keeps the pid, so it is the waiting `sleep`'s pid too).
 const STUB_CURL: &str = r#"#!/bin/sh
 { printf 'curl'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$STUB_LOG"
+[ -n "${STUB_CURL_PIDFILE:-}" ] && echo $$ > "$STUB_CURL_PIDFILE"
 [ -n "${STUB_CURL_EXIT:-}" ] && { echo "curl: (22) stub failure" >&2; exit "$STUB_CURL_EXIT"; }
 out=
 while [ $# -gt 0 ]; do
@@ -538,6 +540,74 @@ fn an_interrupted_install_leaves_no_partial_file_and_the_temporary_name_has_the_
         let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert!(left.is_empty(), "left behind: {left:?}");
     });
+}
+
+/// True while `pid` is a live process: a zombie waiting to be reaped is already dead.
+fn process_alive(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => false,
+        Ok(s) => s.rsplit(')').next().map(|rest| !rest.trim_start().starts_with('Z')).unwrap_or(false),
+    }
+}
+
+#[test]
+fn a_terminate_sent_to_vframe_alone_stops_curl_and_leaves_no_partial_file() {
+    if !Path::new("/proc/self/stat").exists() {
+        return; // the stub's death is read from /proc
+    }
+    for sig in ["-TERM", "-HUP"] {
+        case(|cx| {
+            let fx = Fx::new(cx);
+            let dir = model_dir(&fx);
+            let pidfile = cx.scratch.path("curl.pid");
+            let mut child = Command::new(env!("CARGO_BIN_EXE_vframe"))
+                .args(["model", "install"])
+                .env_clear()
+                .env("HOME", cx.scratch.path("home"))
+                .env("PATH", fx.path())
+                .env("STUB_LOG", &fx.log)
+                .env("STUB_CURL_HANG", "1")
+                .env("STUB_CURL_PIDFILE", &pidfile)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let part = dir.join(format!(".{}.{}.part", vframe_model_file(), child.id()));
+            // the stub has written its pid and then its partial file: the download is under way
+            let mut waited = 0;
+            let stub_pid = loop {
+                if part.exists() {
+                    if let Some(p) = fs::read_to_string(&pidfile).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                        break p;
+                    }
+                }
+                assert!(waited < 100, "the download never started");
+                assert!(child.try_wait().unwrap().is_none(), "vframe exited before the download started");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                waited += 1;
+            };
+            assert!(process_alive(stub_pid), "the stub was not running");
+            // to vframe's pid alone, not its process group
+            assert!(Command::new("kill").args([sig, &child.id().to_string()]).status().unwrap().success());
+            let status = child.wait().unwrap();
+            let mut tries = 0;
+            while process_alive(stub_pid) && tries < 40 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                tries += 1;
+            }
+            let alive = process_alive(stub_pid);
+            if alive {
+                let _ = Command::new("kill").args(["-KILL", &stub_pid.to_string()]).status();
+            }
+            assert!(!alive, "curl was left running after {sig} to vframe alone");
+            assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), None, "{status:?}");
+            assert_eq!(status.code(), Some(if sig == "-TERM" { 143 } else { 129 }), "{status:?}");
+            assert!(!part.exists(), "the partial file is still there");
+            let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert!(left.is_empty(), "left behind: {left:?}");
+        });
+    }
 }
 
 #[test]

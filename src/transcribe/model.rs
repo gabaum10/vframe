@@ -16,7 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
 use super::approved;
 use super::sha256;
@@ -137,6 +137,7 @@ pub fn check_installed(path: &Path) -> Result<State, String> {
 extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn unlink(path: *const c_char) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn _exit(status: i32) -> !;
 }
 
@@ -148,14 +149,25 @@ const SIG_DFL: usize = 0;
 /// The temporary file a signal handler removes: null when there is none.
 static PENDING: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Ctrl-C, a hangup or a terminate while the model is being fetched: remove the half-written file
-/// and exit as a shell reports a process killed by that signal. Destructors do not run on a
-/// signal, so without this the file stays behind. Only async-signal-safe calls (`unlink`, `_exit`).
+/// The running `curl` child while a download is in progress: 0 when there is none. Never negative
+/// or the process group's 0 for `kill`: the handler signals it only when it is positive.
+static CHILD: AtomicI32 = AtomicI32::new(0);
+
+/// Ctrl-C, a hangup or a terminate while the model is being fetched: stop `curl`, remove the
+/// half-written file and exit as a shell reports a process killed by that signal. A signal sent to
+/// this process alone does not reach `curl`, which would otherwise keep downloading (and could
+/// create the file again after it was removed), so `curl` is stopped first. Destructors do not run
+/// on a signal, so without this the file stays behind. Only async-signal-safe calls (`kill`,
+/// `unlink`, `_exit`).
 extern "C" fn on_signal(sig: i32) {
+    let child = CHILD.load(Ordering::SeqCst);
     let p = PENDING.load(Ordering::SeqCst);
     // SAFETY: `p` is null or points at the NUL-terminated path held by the live `Temp`, which clears
-    // it before freeing the path; unlink(2) and _exit(2) are async-signal-safe.
+    // it before freeing the path; kill(2), unlink(2) and _exit(2) are async-signal-safe.
     unsafe {
+        if child > 0 {
+            kill(child, SIGTERM);
+        }
         if !p.is_null() {
             unlink(p);
         }
@@ -306,10 +318,18 @@ fn download(to: &Path, progress_bar: bool) -> Result<(), String> {
     }
     c.arg("--output").arg(to).arg("--").arg(approved::MODEL_URL);
     c.stdin(Stdio::null());
-    match c.status() {
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("curl: command not found. `vframe model install` needs curl to download the model.\n  Install curl, or download the file yourself and use: vframe model install --from FILE".to_string()),
+        Err(e) => return Err(format!("cannot run curl: {e}")),
+    };
+    CHILD.store(child.id() as i32, Ordering::SeqCst);
+    let waited = child.wait();
+    // cleared as soon as the child is reaped, so the handler never signals a pid that is gone
+    CHILD.store(0, Ordering::SeqCst);
+    match waited {
         Ok(st) if st.success() => Ok(()),
         Ok(st) => Err(format!("curl failed ({st}) fetching the model. Nothing was installed. Check your network, or download the file yourself and use: vframe model install --from FILE")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("curl: command not found. `vframe model install` needs curl to download the model.\n  Install curl, or download the file yourself and use: vframe model install --from FILE".to_string()),
         Err(e) => Err(format!("cannot run curl: {e}")),
     }
 }
