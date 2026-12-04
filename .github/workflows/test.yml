@@ -1,0 +1,80 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: ubuntu (all tests, with ffmpeg)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 1
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+      - name: Test
+        run: cargo test --locked
+
+  msrv:
+    name: ubuntu (minimum supported Rust, 1.87)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.87 --profile minimal --no-self-update
+          rustup default 1.87
+          rustc --version
+      - name: Test (the ffmpeg-backed cases are skipped here)
+        env:
+          VFRAME_SKIP_FFMPEG_TESTS: "1"
+        run: cargo test --locked
+
+  macos:
+    name: macos (build, tests that do not need ffmpeg)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+      - name: Build
+        run: cargo build --locked --release
+      - name: Test (the ffmpeg-backed cases are skipped here)
+        env:
+          VFRAME_SKIP_FFMPEG_TESTS: "1"
+        run: cargo test --locked

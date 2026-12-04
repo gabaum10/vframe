@@ -1,0 +1,30 @@
+[package]
+name = "vframe"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Extract still frames from video at timestamps or intervals, with optional band crops and sharpening (drives ffmpeg)"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "vframe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vframe"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
+panic = "unwind"
+incremental = false
+opt-level = 3
+
+[profile.dev]
+panic = "unwind"

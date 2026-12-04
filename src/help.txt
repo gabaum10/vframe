@@ -1,0 +1,80 @@
+vframe — video frame extraction tool
+
+Usage:
+  vframe frame  <video> <timestamp> [flags]                 Pull one frame
+  vframe frames <video> <start> <end> <every> [flags]       Pull frames at interval
+  vframe crop   <video> <timestamp> <x> <y> [flags]         Point crop around (x,y)
+  vframe help                                               This message
+
+Everything in <angle brackets> is a positional argument, in that order. Flags
+only add options; none of them names a positional.
+
+frames: <start> and <end> are timestamps, and <every> is the gap between
+frames in SECONDS, as the fourth positional (1 = a frame a second, 0.5 = two
+a second, 5 = one every five seconds). There is no --every, --interval or
+--fps flag.
+  vframe frames game.mp4 1:00 3:00 5 -o out/       every 5 s from 1:00 to 3:00
+  vframe frames game.mp4 12:04 12:12 0.5 -o out/   two a second over 8 s
+
+Flags (all commands):
+  -o, --output-dir DIR       Output root. Required: pass -o or set
+                             VFRAME_OUTPUT_DIR. Must be a local path.
+  -q, --quality N            JPEG quality 1-31, lower=better (default: 2)
+
+Flags (frame/frames):
+  -b, --bands [T:M:B]        Enable band cropping. Optional ratio (default: 30:40:30)
+                             Each band must be > 0 and the three must sum to 100
+  -s, --sharpen BAND         Sharpen a band: full, far, center, near (repeatable)
+  --sharpen-filter FILTER    Custom ffmpeg filter; a single unsharp filter only
+                             (default: unsharp=5:5:1.0:5:5:0.5)
+
+Flags (frames only):
+  --max-frames N             Refuse a pull of more than N frames, before writing
+                             anything (default: 3000, or VFRAME_MAX_FRAMES).
+                             1 fps over a 25 minute period is 1501 frames.
+
+Flags (crop):
+  --size WxH                 Crop box size (default: 400x300)
+  -s, --sharpen              Sharpen the crop
+  --sharpen-filter FILTER    As above
+
+Timestamps:
+  Accepts seconds (42.5), MM:SS (1:23), or HH:MM:SS (1:02:33)
+
+Output structure:
+  <output_dir>/<video_stem>/<seconds>/
+    full.jpg                 Whole frame    (frame/frames)
+    far.jpg                  Top band       (only with --bands)
+    center.jpg               Middle band    (only with --bands)
+    near.jpg                 Bottom band    (only with --bands)
+    crop-<x>x<y>-WxH.jpg    Point crop     (only with crop command)
+  <seconds> is the timestamp normalized to seconds with 3 decimals, so
+  5, 0:05 and 5.000 all land in 5.000/ in every command.
+  <output_dir>/<video_stem>/.vframe-source records which video the directory
+  belongs to (its full path). Pulling a different video with the same file
+  name into the same output dir is refused, never mixed: use another -o.
+
+Environment:
+  VFRAME_OUTPUT_DIR          Output root (required unless -o is given)
+  VFRAME_QUALITY             Default JPEG quality
+  VFRAME_MAX_FRAMES          Default frame cap for the frames command
+  VFRAME_SHARPEN             Default unsharp filter
+
+Notes:
+  - frames refuses a pull of more than 3000 frames (a start/end/interval typo
+    would otherwise write without limit). Raise it with --max-frames N
+  - Files are written mode 0600, directories 0700
+  - crop pulls straight from the video (never reuses full.jpg) and writes
+    only the crop file; the box is clamped to the frame edges
+  - Video names that would make an unsafe directory (empty, dot-leading,
+    containing / or control characters) are refused: rename the file
+  - One video per <video_stem> directory: two different files both named
+    final.mp4 cannot share an output dir (the second pull fails and names both
+    paths). Re-pulling the same file is fine. A <video_stem> directory made by
+    an older vframe has no record: it is adopted with a WARNING, and the frames
+    already in it are unverified. The record is the path, not the contents:
+    replacing the file at the same path is not detected; delete the
+    <video_stem> directory before pulling from a replaced file
+  - Warns on variable framerate (common with phone/gimbal footage)
+  - Seeks before input (-ss before -i) for speed
+  - Uses -accurate_seek for frame-honest timestamps
