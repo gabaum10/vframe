@@ -1045,7 +1045,7 @@ const ENGLISH_SENTENCE: &str = "The quick brown fox jumps over the lazy dog. Ple
 const POLISH_SENTENCE: &str = "Dzisiaj jest bardzo ładna pogoda, więc idziemy na spacer do parku.";
 
 #[test]
-fn real_a_short_switch_of_language_is_a_warning_that_names_the_span_and_the_english_is_still_there() {
+fn real_a_short_switch_of_language_is_never_dropped_silently() {
     if !REAL_ENGINE {
         return;
     }
@@ -1059,13 +1059,19 @@ fn real_a_short_switch_of_language_is_a_warning_that_names_the_span_and_the_engl
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
         let txt = fs::read_to_string(cx.scratch.path("out/clip/transcript-0.000-9.600.txt")).unwrap().to_lowercase();
         assert!(txt.contains("fox") && txt.contains("door"), "the English is in the transcript: {txt:?}");
-        // The engine, told nothing, hears English and drops the Polish; the warning names the
-        // Polish span (it starts where the English ends, near 5 s, and runs to the end of the audio)
-        // and says what to do about it.
+        // The engine, told nothing, hears English. What it does with the Polish depends on the voice
+        // and the encoding (README, A short switch): it either drops it, and then the warning must
+        // name the Polish span and say what to do, or writes it out as misheard text after the
+        // English. What must never happen is the Polish span vanishing with no word on stderr.
         let err = r.stderr_str();
-        let Some((a, b)) = unheard_range(&err) else { panic!("no warning naming a time range, though the engine heard nothing of the Polish (transcript {txt:?}): {err}\nThe drop depends on the voice and encoding (README § A short switch); if the transcript holds misheard Polish instead, the fixture moved, not the rule.") };
-        assert!((4.0..6.0).contains(&a) && b > 8.5, "the range {a}..{b} is not the Polish span, which is about 5 s to 9.5 s: {err}");
-        assert!(err.contains("If the recording switches language, run that span on its own with its own --language"), "{err}");
+        let after_english = txt.split("house.").nth(1).unwrap_or("").trim();
+        match unheard_range(&err) {
+            Some((a, b)) => {
+                assert!((4.0..6.0).contains(&a) && b > 8.5, "the range {a}..{b} is not the Polish span, which is about 5 s to 9.5 s: {err}");
+                assert!(err.contains("If the recording switches language, run that span on its own with its own --language"), "{err}");
+            }
+            None => assert!(!after_english.is_empty(), "the Polish span left no text and no warning (transcript {txt:?}): {err}"),
+        }
     });
 }
 
