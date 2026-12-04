@@ -646,7 +646,7 @@ mod tests {
         assert_eq!(says_about(clicks), None);
         // Loud sound warns, whatever it is. Level is all this can see, so music, applause and a
         // crowd are indistinguishable here from speech the engine skipped, and each of them warns
-        // (the README says so): a chord, applause-like bursts of noise, and pink noise at a
+        // (docs/languages.md says so): a chord, applause-like bursts of noise, and pink noise at a
         // level of loud background.
         let chord: Vec<f32> = (0..n).map(|i| [261.63f32, 329.63, 392.0].iter().map(|f| (2.0 * std::f32::consts::PI * f * i as f32 / 16000.0).sin()).sum::<f32>() * 0.08).collect();
         assert!(says_about(chord).is_some());

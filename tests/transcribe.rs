@@ -1060,7 +1060,7 @@ fn real_a_short_switch_of_language_is_never_dropped_silently() {
         let txt = fs::read_to_string(cx.scratch.path("out/clip/transcript-0.000-9.600.txt")).unwrap().to_lowercase();
         assert!(txt.contains("fox") && txt.contains("door"), "the English is in the transcript: {txt:?}");
         // The engine, told nothing, hears English. What it does with the Polish depends on the voice
-        // and the encoding (README, A short switch): it either drops it, and then the warning must
+        // and the encoding (docs/languages.md, A short switch): it either drops it, and then the warning must
         // name the Polish span and say what to do, or writes it out as misheard text after the
         // English. What must never happen is the Polish span vanishing with no word on stderr.
         let err = r.stderr_str();

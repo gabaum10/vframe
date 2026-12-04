@@ -24,10 +24,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_readme_names_this_model_exactly() {
-        let readme = include_str!("../../README.md");
+    fn the_docs_name_this_model_exactly() {
+        let readme = include_str!("../../docs/transcription.md");
         for (what, v) in [("file", MODEL_FILE), ("address", MODEL_URL), ("sha256", MODEL_SHA256)] {
-            assert!(readme.contains(&format!("`{v}`")), "README.md does not carry the approved model's {what} ({v}): update it with approved.rs");
+            assert!(readme.contains(&format!("`{v}`")), "docs/transcription.md does not carry the approved model's {what} ({v}): update it with approved.rs");
         }
     }
 

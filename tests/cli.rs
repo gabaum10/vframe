@@ -626,14 +626,39 @@ fn help_the_positional_form_works() {
 }
 
 #[test]
-fn help_readme_and_help_give_the_same_form() {
+fn help_the_docs_and_help_give_the_same_form() {
     case(|cx| {
         let fx = Fx::bare(cx);
-        let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
-        assert!(readme.contains(SYNTAX));
-        assert!(readme.contains("there is no `--every`"));
+        let page = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/commands.md")).unwrap();
+        assert!(page.contains(SYNTAX));
+        assert!(page.contains("there is no `--every`"));
         assert!(fx.run(&["help"]).stdout_str().contains(SYNTAX));
     });
+}
+
+/// The help a release binary prints (the built-in engine): what `docs/commands.md` must carry
+/// verbatim between its help markers. Built from the same files `vframe::HELP` is, so it does not
+/// depend on which features this test was compiled with.
+const RELEASE_HELP: &str = concat!(include_str!("../src/help.txt"), include_str!("../src/help-transcribe.txt"), include_str!("../src/help-embedded.txt"));
+
+/// `docs/commands.md` carries the release help exactly, and is never hand-edited: with
+/// `VFRAME_BLESS_DOCS=1` this test rewrites the block from the help text instead of checking it.
+#[test]
+fn help_the_docs_carry_the_release_help() {
+    const BEGIN: &str = "<!-- help:begin -->\n```text\n";
+    const END: &str = "```\n<!-- help:end -->";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/commands.md");
+    let page = fs::read_to_string(&path).unwrap();
+    let b = page.find(BEGIN).expect("docs/commands.md has no help:begin marker") + BEGIN.len();
+    let e = b + page[b..].find(END).expect("docs/commands.md has no help:end marker");
+    if std::env::var_os("VFRAME_BLESS_DOCS").is_some_and(|v| v == "1") {
+        assert!(std::env::var_os("CI").is_none(), "VFRAME_BLESS_DOCS rewrites docs/commands.md and is for a local run; CI must check it, not rewrite it");
+        fs::write(&path, format!("{}{}{}", &page[..b], RELEASE_HELP, &page[e..])).unwrap();
+        return;
+    }
+    assert!(page[b..e] == *RELEASE_HELP, "docs/commands.md's full usage differs from the help text; regenerate it: VFRAME_BLESS_DOCS=1 cargo test --locked --test cli help_the_docs_carry_the_release_help");
+    #[cfg(feature = "transcribe")]
+    assert_eq!(HELP, RELEASE_HELP);
 }
 
 // ============================================================================ help and the command line
