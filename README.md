@@ -100,7 +100,7 @@ An output directory is required: pass `-o DIR` or set `VFRAME_OUTPUT_DIR`. There
 | `help` | `vframe help` | Show full usage |
 
 > [!IMPORTANT]
-> `frames` takes four positional arguments, in that order: `<video> <start> <end> <every>`. `<every>` is the number of seconds between frames: `1` is a frame a second, `0.5` is two a second. There is no `--every`, `--interval` or `--fps` flag, and passing one is an error that says so.
+> `frames` takes four positional arguments, in that order: `<video> <start> <end> <every>`. `<every>` is the number of seconds between frames: `1` is a frame a second, `0.5` is two a second; there is no `--every`, `--interval` or `--fps` flag, and passing one is an error that says so.
 
 Timestamps are seconds (`42.5`), `MM:SS` or `HH:MM:SS`. `vframe help` prints the full usage.
 
