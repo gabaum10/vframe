@@ -39,7 +39,7 @@ apt-get install -y curl ca-certificates
 
 <!-- proof:install:begin -->
 ```bash
-version=v0.3.1
+version=v0.3.2
 target=x86_64-unknown-linux-musl     # or aarch64-apple-darwin
 base=https://github.com/gabaum10/vframe/releases/download/$version
 

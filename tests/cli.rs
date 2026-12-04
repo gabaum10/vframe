@@ -681,6 +681,29 @@ fn cli_help_is_the_same_text_however_it_is_asked_for() {
     });
 }
 
+/// `--version` and `version` print one line, `vframe <Cargo version>`, to stdout and exit 0; what
+/// follows them is ignored, as it is after `help`, and the help names the command.
+#[test]
+fn cli_version_is_one_line_from_the_package_version() {
+    case(|cx| {
+        let fx = Fx::bare(cx);
+        let want = format!("vframe {}\n", env!("CARGO_PKG_VERSION"));
+        for args in [&["--version"][..], &["version"], &["--version", "x"], &["version", "--bogus"]] {
+            let r = fx.run(args);
+            assert_eq!(r.code, Some(0), "{args:?}");
+            assert_eq!(r.stdout_str(), want, "{args:?}");
+            assert_eq!(r.stderr_str(), "", "{args:?}");
+        }
+        assert!(fx.run(&["help"]).stdout_str().contains("vframe version"));
+        // only the exact spellings: a near miss is still an unknown command
+        for bad in ["-V", "--Version", "VERSION"] {
+            let r = fx.run(&[bad]);
+            assert_eq!(r.code, Some(1), "{bad}");
+            assert_eq!(r.stdout_str(), "", "{bad}");
+        }
+    });
+}
+
 /// Command lines that are refused before a single file is written, and the exact refusal.
 #[test]
 fn cli_refusals_are_exact() {

@@ -15,7 +15,7 @@ feature=$(cd "$(dirname "${2:?usage: compare-builds.sh PLAIN FEATURE}")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin" "$work/vid"
-printf 'x' > "$work/vid/game.mp4"
+printf 'x' > "$work/vid/clip.mp4"
 cat > "$work/bin/ffmpeg" <<'STUB'
 #!/bin/sh
 [ -n "${STUB_FFMPEG_FAIL:-}" ] && { echo "ffmpeg: stub failure" >&2; exit 1; }
@@ -67,7 +67,7 @@ with_env() {
   CASE_ENV=
 }
 
-v="$work/vid/game.mp4"
+v="$work/vid/clip.mp4"
 run_case frame "$v" 14 -o out
 run_case frame "$v" 1:05 -o out --bands --sharpen far
 run_case frames "$v" 0 3 1 -o out

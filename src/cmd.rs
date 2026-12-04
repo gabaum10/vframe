@@ -115,6 +115,7 @@ fn dispatch(argv: &[B]) -> R<()> {
         #[cfg(has_transcribe)]
         b"model" => crate::transcribe::cmd_model(rest),
         b"help" | b"-h" | b"--help" => usage(),
+        b"version" | b"--version" => say(concat!("vframe ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()),
         _ => die(&cat(&[b"unknown command: ", cmd, b" (try: vframe help)"])),
     }
 }
@@ -831,14 +832,15 @@ mod tests {
     #[test]
     fn the_help_text_is_the_expected_text() {
         assert!(HELP.starts_with("vframe \u{2014} video frame extraction tool\n\nUsage:\n"));
-        // the text of the build without transcription is the first 80 lines in either build
-        let base: String = HELP.lines().take(80).map(|l| format!("{l}\n")).collect();
+        // the text of the build without transcription is the first `n` lines in either build
+        let n = include_str!("help.txt").lines().count();
+        let base: String = HELP.lines().take(n).map(|l| format!("{l}\n")).collect();
         assert!(base.ends_with("  - Uses -accurate_seek for frame-honest timestamps\n"));
         assert_eq!(base, include_str!("help.txt"));
         #[cfg(not(has_transcribe))]
-        assert_eq!(HELP.lines().count(), 80);
+        assert_eq!(HELP.lines().count(), n);
         #[cfg(has_transcribe)]
-        assert!(HELP.lines().skip(80).any(|l| l.starts_with("Transcription (speech to text")));
+        assert!(HELP.lines().skip(n).any(|l| l.starts_with("Transcription (speech to text")));
     }
 
     #[test]

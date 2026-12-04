@@ -47,6 +47,7 @@ Usage:
   vframe frames <video> <start> <end> <every> [flags]       Pull frames at interval
   vframe crop   <video> <timestamp> <x> <y> [flags]         Point crop around (x,y)
   vframe help                                               This message
+  vframe version                                            Print the version (also --version)
 
 Everything in <angle brackets> is a positional argument, in that order. Flags
 only add options; none of them names a positional.
@@ -55,8 +56,8 @@ frames: <start> and <end> are timestamps, and <every> is the gap between
 frames in SECONDS, as the fourth positional (1 = a frame a second, 0.5 = two
 a second, 5 = one every five seconds). There is no --every, --interval or
 --fps flag.
-  vframe frames game.mp4 1:00 3:00 5 -o out/       every 5 s from 1:00 to 3:00
-  vframe frames game.mp4 12:04 12:12 0.5 -o out/   two a second over 8 s
+  vframe frames clip.mp4 1:00 3:00 5 -o out/       every 5 s from 1:00 to 3:00
+  vframe frames clip.mp4 12:04 12:12 0.5 -o out/   two a second over 8 s
 
 Flags (all commands):
   -o, --output-dir DIR       Output root. Required: pass -o or set
@@ -214,7 +215,7 @@ Bands exist because a 30-pixel subject on a contact sheet is unreadable, but the
 
 | Status | When |
 |--------|------|
-| `0` | Success, and `help`; `vframe model status` when the model is installed and verified |
+| `0` | Success, `help` and `version`; `vframe model status` when the model is installed and verified |
 | `1` | Every refusal and failure, with a `vframe: ...` line on stderr, every transcription failure included; `vframe model status` when the model is not installed and verified |
 | `ffprobe`'s own | `ffprobe` itself fails while reading a frame's height for `--bands` |
 | `127`, `126` | `ffprobe` cannot be found (`127`) or cannot be started (`126`) at that same step, as a shell reports it |

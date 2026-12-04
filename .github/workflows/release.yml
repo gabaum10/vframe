@@ -68,6 +68,11 @@ jobs:
       - name: Smoke test and path check
         run: |
           bin="$RUNNER_TEMP/out/vframe"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$("$bin" --version)" != "vframe $version" ]; then
+            echo "--version does not print vframe $version" >&2
+            exit 1
+          fi
           out=$("$bin" help)
           case "$out" in
             "vframe "*"video frame extraction tool"*) echo "help ok" ;;
@@ -176,6 +181,11 @@ jobs:
       - name: Smoke test and path check
         run: |
           bin="target/aarch64-apple-darwin/release/vframe"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$("$bin" --version)" != "vframe $version" ]; then
+            echo "--version does not print vframe $version" >&2
+            exit 1
+          fi
           out=$("$bin" help)
           case "$out" in
             "vframe "*"video frame extraction tool"*) echo "help ok" ;;
