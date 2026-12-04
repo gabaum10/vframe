@@ -138,7 +138,10 @@ impl Stubs {
 
 /// Logs its arguments and environment, then writes a stand-in image to the last argument.
 /// `STUB_FFMPEG_EXIT` makes it fail (after writing, with `STUB_FFMPEG_PARTIAL=1`), `STUB_FFMPEG_EMPTY=1` makes it
-/// write nothing, `STUB_FFMPEG_FAIL_ON=<name>` makes it fail only for an output ending in that name.
+/// write nothing, `STUB_FFMPEG_WRITE=short|truncated|text` makes it exit 0 after writing 4 bytes of text or a JPEG
+/// that stops before its end marker (the default output is a minimal JPEG-shaped file),
+/// `STUB_FFMPEG_FAIL_ON=<name>` and `STUB_FFMPEG_WRITE_ON=<name>` limit a failure or a bad write to an output
+/// ending in that name.
 const STUB_FFMPEG: &str = r#"#!/bin/sh
 {
   printf 'ffmpeg'
@@ -158,7 +161,16 @@ if [ "$fail" != 0 ]; then
   exit "$fail"
 fi
 [ "${STUB_FFMPEG_EMPTY:-}" = 1 ] && exit 0
-printf 'stub-image\n' > "$out"
+mode=${STUB_FFMPEG_WRITE:-}
+if [ -n "${STUB_FFMPEG_WRITE_ON:-}" ]; then
+  case "$out" in *"$STUB_FFMPEG_WRITE_ON") ;; *) mode= ;; esac
+fi
+case "$mode" in
+  short) printf 'FAKE' > "$out" ;;
+  truncated) printf '\377\330\377\340stub-image' > "$out" ;;
+  text) printf 'not a jpeg\377\331' > "$out" ;;
+  *) printf '\377\330\377\340stub-image\377\331' > "$out" ;;
+esac
 "#;
 
 const STUB_FFPROBE: &str = r#"#!/bin/sh
@@ -866,7 +878,7 @@ fn stub_frame_calls_ffprobe_then_ffmpeg_with_exactly_these_arguments() {
              ffmpeg [-nostdin] [-hide_banner] [-loglevel] [warning] [-accurate_seek] [-ss] [83.000] [-i] [file:./v.mp4] [-frames:v] [1] [-q:v] [2] [-update] [1] [-y] [file:./out/v/83.000/full.jpg]\n\
              env LC_NUMERIC=C umask=0077\n"
         );
-        assert_eq!(bytes(&fx.tmp.join("out/v/83.000/full.jpg")), b"stub-image\n");
+        assert_eq!(bytes(&fx.tmp.join("out/v/83.000/full.jpg")), b"\xff\xd8\xff\xe0stub-image\xff\xd9");
         assert_eq!(fs::read_to_string(fx.tmp.join("out/v/.vframe-source")).unwrap(), format!("{}\n", realpath(&fx.tmp.join("v.mp4"))));
     });
 }
@@ -1020,6 +1032,31 @@ fn stub_ffmpeg_failures_remove_what_they_wrote_and_say_so() {
         let r = go(&[("STUB_FFMPEG_EMPTY", "1")], &["frame", "v.mp4", "3", "-o", "out"]);
         assert_eq!((r.code, r.stderr_str()), (Some(1), "vframe: no output written: frame at 3.000s in v.mp4 (past end of video?)\n".to_string()));
         assert_eq!(tree(&fx.tmp.join("out")), ["v", "v/.vframe-source"]);
+        // ffmpeg exits 0 but leaves a file that is not a whole JPEG: same failure, same cleanup
+        for (mode, why) in [("short", "too short to be a JPEG: 4 bytes"), ("truncated", "does not end like a JPEG, so it looks cut short"), ("text", "does not start like a JPEG")] {
+            let r = go(&[("STUB_FFMPEG_WRITE", mode)], &["frame", "v.mp4", "3", "-o", "out"]);
+            assert_eq!(r.code, Some(1), "{mode}");
+            assert_eq!(r.stdout_str(), "vframe: pulling frame at 3 from v.mp4\n");
+            assert_eq!(r.stderr_str(), format!("vframe: ffmpeg wrote a bad image: ./out/v/3.000/full.jpg ({why})\n"), "{mode}");
+            assert_eq!(tree(&fx.tmp.join("out")), ["v", "v/.vframe-source"], "{mode}");
+        }
+        // a crop and a later frame in a run are held to the same check
+        let r = go(&[("STUB_FFMPEG_WRITE", "short"), ("STUB_FFMPEG_WRITE_ON", "1.000/full.jpg")], &["frames", "v.mp4", "0", "2", "1", "-o", "out"]);
+        assert_eq!(r.code, Some(1));
+        assert_eq!(r.stdout_str(), "vframe: frame at 0.000s\nvframe: frame at 1.000s\n");
+        assert!(r.stderr_str().contains("ffmpeg wrote a bad image: ./out/v/1.000/full.jpg"), "{}", r.stderr_str());
+        assert_eq!(tree(&fx.tmp.join("out/v/0.000")), ["full.jpg"]);
+        fs::remove_dir_all(fx.tmp.join("out/v/0.000")).unwrap();
+        let r = go(&[("STUB_FFMPEG_WRITE", "truncated")], &["crop", "v.mp4", "2", "5", "6", "-o", "out"]);
+        assert_eq!(r.code, Some(1));
+        assert!(r.stderr_str().ends_with("(does not end like a JPEG, so it looks cut short)\n"), "{}", r.stderr_str());
+        assert_eq!(tree(&fx.tmp.join("out")), ["v", "v/.vframe-source"]);
+        // a stub that writes a bad file only for the bands: the frame before it stays, the bad band goes
+        let r = go(&[("STUB_FFMPEG_WRITE", "short"), ("STUB_FFMPEG_WRITE_ON", "center.jpg")], &["frame", "v.mp4", "4", "--bands", "-o", "out"]);
+        assert_eq!(r.code, Some(1));
+        assert!(r.stderr_str().contains("ffmpeg wrote a bad image: ./out/v/4.000/center.jpg"), "{}", r.stderr_str());
+        assert_eq!(tree(&fx.tmp.join("out/v/4.000")), ["far.jpg", "full.jpg"]);
+        fs::remove_dir_all(fx.tmp.join("out/v/4.000")).unwrap();
         // a failure with other files in the second's directory keeps the directory
         fs::create_dir_all(fx.tmp.join("out/v/3.000")).unwrap();
         fs::write(fx.tmp.join("out/v/3.000/keep.txt"), b"k").unwrap();

@@ -188,7 +188,7 @@ A flag outranks its variable, and an empty variable counts as unset.
 - **Near-lossless JPEG.** `-q:v 2` by default; the encoder's default quality smears fine detail.
 - **Variable framerate warning.** Detects phone and gimbal footage whose frame timestamps will not land on exact frames.
 - **Contained.** Writes only under `<dir>/<video_stem>/`, uses no temporary files, and creates files with mode 0600 and directories with mode 0700. Video names that would make an unsafe directory (empty, leading dot, containing `/` or control characters) and output directories that look like URLs are refused.
-- **Loud on failure.** A frame that cannot be pulled (for example, one past the end of the video) is an error that removes the partial output, never a silent skip.
+- **Loud on failure.** A frame that cannot be pulled (for example, one past the end of the video) is an error that removes the partial output, never a silent skip. Every file `ffmpeg` writes is checked afterwards: if it is missing, empty, or not a whole JPEG (it must start with `FF D8 FF` and end with `FF D9`), the run fails the same way, even when `ffmpeg` exited 0.
 - **Capped.** `frames` refuses a pull of more than 3000 frames (or `--max-frames N`) before it writes anything, so a typo in the start, end or interval cannot write without limit.
 - **Crop stands alone.** `crop` never reuses an existing `full.jpg`: it pulls the crop straight from the video (unsharpened unless you pass `-s`) and writes only the crop file. The box is clamped to the frame edges.
 
