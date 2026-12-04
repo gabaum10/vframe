@@ -48,7 +48,7 @@ if [ "$last" = "pipe:1" ]; then
   exit 0
 fi
 out=${last#file:}
-printf 'stub-image\n' > "$out"
+printf '\377\330\377\340stub-image\377\331' > "$out"
 "#;
 
 /// `--help` describes the options; a run records its arguments and how many bytes arrived on
@@ -96,7 +96,7 @@ struct Fx<'a> {
 impl<'a> Fx<'a> {
     fn new(cx: &'a Cx) -> Fx<'a> {
         let root = cx.scratch.root().to_path_buf();
-        let video = cx.scratch.write("v/game.mp4", b"");
+        let video = cx.scratch.write("v/clip.mp4", b"");
         let bin = cx.scratch.mkdir("stub-bin");
         for (name, body) in [("ffprobe", STUB_FFPROBE), ("ffmpeg", STUB_FFMPEG), ("whisper-cli", STUB_WHISPER_CLI), ("curl", STUB_CURL)] {
             let p = bin.join(name);
@@ -136,7 +136,7 @@ impl<'a> Fx<'a> {
     }
 
     fn stem(&self) -> PathBuf {
-        self.out.join("game")
+        self.out.join("clip")
     }
 
     /// Names in the stem directory that are transcript files or their temporaries.
@@ -247,10 +247,10 @@ fn a_video_with_no_audio_stream_is_refused_before_anything_is_written() {
         let fx = Fx::new(cx);
         let m = fx.model();
         let r = fx.transcribe(&["--model", m.to_str().unwrap()]).env("STUB_NO_AUDIO", "1").env("STUB_SRT", fx.srt(TWO_SEGMENTS)).run();
-        fail(&r, "no audio stream in game.mp4");
+        fail(&r, "no audio stream in clip.mp4");
         assert!(!fx.out.exists(), "a refusal wrote the output directory");
         let r = fx.transcribe(&["--model", m.to_str().unwrap()]).env("STUB_PROBE_EXIT", "3").run();
-        fail(&r, "ffprobe failed while checking game.mp4 for an audio stream");
+        fail(&r, "ffprobe failed while checking clip.mp4 for an audio stream");
         assert!(!fx.out.exists());
     });
 }
@@ -273,7 +273,7 @@ fn external_a_run_writes_frames_then_both_transcripts_with_video_times() {
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
         let out = r.stdout_str();
         assert!(out.contains("vframe: frame at 2.000s") && out.contains("vframe: frame at 5.000s") && out.contains("vframe: frame at 8.000s"), "{out}");
-        assert!(out.contains("transcribing 6.000s of game.mp4 with "), "{out}");
+        assert!(out.contains("transcribing 6.000s of clip.mp4 with "), "{out}");
         assert!(out.contains("transcript-2.000-8.000.txt") && out.contains("transcript-2.000-8.000.srt"), "{out}");
         assert!(out.contains("done \u{2014} 3 frames"), "{out}");
         assert_eq!(fx.transcript_files(), vec!["transcript-2.000-8.000.srt", "transcript-2.000-8.000.txt"]);
@@ -318,7 +318,7 @@ fn external_no_recognized_speech_is_a_refusal_that_writes_no_transcript() {
         let silent = "1\n00:00:00,000 --> 00:00:05,000\n [BLANK_AUDIO]\n\n2\n00:00:05,000 --> 00:00:06,000\n (music)\n\n";
         for srt in ["", silent] {
             let r = fx.transcribe(&["--model", m.to_str().unwrap()]).env("STUB_SRT", fx.srt(srt)).run();
-            fail(&r, "no speech recognized in 2.000..8.000 of game.mp4. No transcript was written");
+            fail(&r, "no speech recognized in 2.000..8.000 of clip.mp4. No transcript was written");
             assert_eq!(fx.transcript_files(), Vec::<String>::new());
             // the frames were pulled first and stay
             assert!(fx.stem().join("2.000/full.jpg").exists());
@@ -338,7 +338,7 @@ fn external_failures_are_loud_and_leave_no_transcript_or_temporary_file() {
         assert_eq!(fx.transcript_files(), Vec::<String>::new());
         // ffmpeg cannot decode the audio
         let r = fx.transcribe(&["--model", ms]).env("STUB_AUDIO_EXIT", "1").env("STUB_SRT", fx.srt(TWO_SEGMENTS)).run();
-        fail(&r, "ffmpeg failed: decoding the audio of game.mp4. No transcript was written");
+        fail(&r, "ffmpeg failed: decoding the audio of clip.mp4. No transcript was written");
         assert_eq!(fx.transcript_files(), Vec::<String>::new());
         // the audio is digital silence: refused without asking the engine, which would invent words
         let before = fx.log().matches("whisper-cli").count();
@@ -348,7 +348,7 @@ fn external_failures_are_loud_and_leave_no_transcript_or_temporary_file() {
         assert_eq!(fx.log().matches("whisper-cli").count(), before + 1, "the engine ran on silence: {}", fx.log()); // only the --help check
         // the span has no audio at all
         let r = fx.transcribe(&["--model", ms]).env("STUB_AUDIO_BYTES", "0").env("STUB_SRT", fx.srt(TWO_SEGMENTS)).run();
-        fail(&r, "no audio in 2.000..8.000 of game.mp4");
+        fail(&r, "no audio in 2.000..8.000 of clip.mp4");
         assert_eq!(fx.transcript_files(), Vec::<String>::new());
     });
 }

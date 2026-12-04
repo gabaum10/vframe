@@ -459,8 +459,9 @@ fn check_vfr(video: &[u8]) {
 }
 
 /// Every ffmpeg call goes through here. It writes exactly one image to `outpath` (always through
-/// the `file:` protocol), never reads stdin, and fails loud: a nonzero exit or an empty output
-/// removes the output and dies.
+/// the `file:` protocol), never reads stdin, and fails loud: a nonzero exit, an empty output or an
+/// output that is not a whole JPEG removes the output and dies. (ffmpeg's exit status alone is not
+/// proof: a wrapper or a stand-in can exit 0 and leave anything at that path.)
 fn run_ffmpeg(outpath: &[u8], what: &[u8], args: &[B]) -> R<()> {
     let dir = parent(outpath);
     fsx::mkdir_p(&dir).or_else(tool_failed)?;
@@ -487,7 +488,45 @@ fn run_ffmpeg(outpath: &[u8], what: &[u8], args: &[B]) -> R<()> {
         fsx::rmdir_quiet(&dir);
         return die(&cat(&[b"no output written: ", what]));
     }
+    if let Some(why) = jpeg_problem(outpath) {
+        fsx::rm_f(outpath).or_else(tool_failed)?;
+        fsx::rmdir_quiet(&dir);
+        return die(&cat(&[b"ffmpeg wrote a bad image: ", outpath, b" (", why.as_bytes(), b")"]));
+    }
     Ok(())
+}
+
+/// What is wrong with the file ffmpeg was asked to write, if anything. A whole JPEG file starts with
+/// the SOI marker `FF D8 FF` and ends with the EOI marker `FF D9`; ffmpeg's encoder writes both, and
+/// nothing after EOI. This catches a stand-in's stub bytes, text, and an encode cut short, without
+/// decoding the image.
+fn jpeg_problem(path: &[u8]) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(fsx::path_of(path)) {
+        Ok(f) => f,
+        Err(e) => return Some(format!("cannot read it: {}", e.raw_os_error().map_or_else(|| e.to_string(), strerror))),
+    };
+    let len = match f.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => return Some("not a regular file".to_string()),
+        Err(e) => return Some(format!("cannot read it: {}", e.raw_os_error().map_or_else(|| e.to_string(), strerror))),
+    };
+    // SOI and EOI cannot share a byte in a real JPEG, so anything under five bytes is not one
+    if len < 5 {
+        return Some(format!("too short to be a JPEG: {len} bytes"));
+    }
+    let (mut head, mut tail) = ([0u8; 3], [0u8; 2]);
+    let read = f.read_exact(&mut head).and_then(|()| f.seek(SeekFrom::End(-2))).and_then(|_| f.read_exact(&mut tail));
+    if let Err(e) = read {
+        return Some(format!("cannot read it: {}", e.raw_os_error().map_or_else(|| e.to_string(), strerror)));
+    }
+    if head != [0xFF, 0xD8, 0xFF] {
+        return Some("does not start like a JPEG".to_string());
+    }
+    if tail != [0xFF, 0xD9] {
+        return Some("does not end like a JPEG, so it looks cut short".to_string());
+    }
+    None
 }
 
 fn strs(a: &[&[u8]]) -> Vec<B> {
