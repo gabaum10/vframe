@@ -67,7 +67,10 @@ pub struct Decision {
     pub refusal: Option<String>,
 }
 
+/// A probability as a whole percent, always within 0% to 100%; a value that is not a number
+/// counts as 0%.
 fn pct(p: f32) -> String {
+    let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
     format!("{}%", (p * 100.0).round() as i32)
 }
 
@@ -200,6 +203,16 @@ mod tests {
     }
     fn s(n: usize) -> usize {
         n * SAMPLE_RATE
+    }
+
+    #[test]
+    fn a_percentage_is_never_nonsense() {
+        for (p, want) in [(0.5f32, "50%"), (1.0, "100%"), (0.0, "0%"), (1.7, "100%"), (-0.2, "0%"), (f32::NAN, "0%"), (f32::INFINITY, "0%"), (f32::NEG_INFINITY, "0%")] {
+            assert_eq!(pct(p), want, "{p}");
+        }
+        // range() over non-finite values still prints sane percentages, never the integer limits
+        let r = range([f32::NAN, 0.5].into_iter());
+        assert!(!r.contains("2147483647") && !r.contains("-"), "{r}");
     }
 
     #[test]

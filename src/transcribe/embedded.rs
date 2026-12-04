@@ -8,7 +8,7 @@ use super::{audio, cpu, engine, language, peak, SILENCE_PEAK};
 pub struct Embedded;
 
 extern "C" fn on_progress(percent: std::os::raw::c_int) {
-    super::report_progress(percent.max(0) as u32);
+    super::report_progress(percent.clamp(0, 100) as u32);
 }
 
 impl Transcriber for Embedded {
@@ -39,7 +39,8 @@ impl Transcriber for Embedded {
         // Listen for the language first, by whisper's own detection, one stretch at a time. The
         // run uses the language decided from that, never the engine's own guess: on a recording
         // that switched language, the engine's own detection run lost the English at its start.
-        let heard = if e.is_multilingual() {
+        let multilingual = e.is_multilingual();
+        let heard = if multilingual {
             let per_ms = audio::SAMPLE_RATE / 1000;
             let mut stretches = Vec::new();
             for (a, b) in language::stretches(samples.len()) {
@@ -53,6 +54,12 @@ impl Transcriber for Embedded {
         } else {
             Heard::EnglishOnly
         };
+        // Detection proves the encoder and the language logits are finite. When it did not run (an
+        // English-only model, or no stretch with sound to listen to), prove the model directly, before
+        // the long decode.
+        if !matches!(&heard, Heard::Stretches(v) if !v.is_empty()) {
+            e.check_usable(opts.threads).map_err(Failure::Run)?;
+        }
         let lang = (opts.judge)(&heard).map_err(Failure::Refused)?;
         e.run(samples, opts.threads, lang.as_deref(), Some(on_progress)).map_err(Failure::Run)?;
         Ok(e.segments().into_iter().map(|r| Raw { t0_cs: r.t0_cs, t1_cs: r.t1_cs, text: r.text, no_speech: r.no_speech }).collect())

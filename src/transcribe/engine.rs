@@ -23,6 +23,7 @@ extern "C" {
     fn vfw_free(ctx: *mut Ctx);
     fn vfw_lang_known(code: *const c_char) -> c_int;
     fn vfw_is_multilingual(ctx: *mut Ctx) -> c_int;
+    fn vfw_check(ctx: *mut Ctx, n_threads: c_int, err: *mut c_char, errlen: usize) -> c_int;
     #[allow(clippy::too_many_arguments)]
     fn vfw_detect(ctx: *mut Ctx, samples: *const f32, n_samples: c_int, n_threads: c_int, top: *mut c_char, toplen: usize, top_prob: *mut f32, err: *mut c_char, errlen: usize) -> c_int;
 }
@@ -86,6 +87,22 @@ impl Engine {
     pub fn is_multilingual(&self) -> bool {
         // SAFETY: `self.ctx` is live.
         unsafe { vfw_is_multilingual(self.ctx) == 1 }
+    }
+
+    /// Prove the model computes real numbers: one encoder pass and one decoder step on a test
+    /// tone, every output tested. Works for every model, English-only ones included. A damaged
+    /// file that still loads fails here in seconds instead of running a whole decode on NaN.
+    pub fn check_usable(&mut self, threads: usize) -> Result<(), String> {
+        let mut err = [0u8; ERRLEN];
+        let threads = c_int::try_from(threads.max(1)).unwrap_or(1);
+        // SAFETY: `self.ctx` is live; `err` is valid for writes of ERRLEN bytes; the function
+        // catches every C++ exception.
+        let rc = unsafe { vfw_check(self.ctx, threads, err.as_mut_ptr().cast(), ERRLEN) };
+        if rc != 0 {
+            let m = message(&err);
+            return Err(if m.is_empty() { format!("the model check failed (code {rc})") } else { m });
+        }
+        Ok(())
     }
 
     /// Detect the spoken language of the first 30 seconds of `samples` (16 kHz mono).
@@ -219,5 +236,33 @@ mod tests {
         }
         assert!(Engine::load(&d.join("missing.bin")).is_err());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The model check that every model gets (an English-only one included, which skips language
+    /// detection): a model whose mel filters are NaN loads and is refused by it in seconds, and
+    /// an intact one passes. Runs only when `VFRAME_TEST_MODEL` names a real model file.
+    #[test]
+    fn a_damaged_model_that_loads_fails_the_model_check_and_an_intact_one_passes() {
+        let Some(path) = std::env::var_os("VFRAME_TEST_MODEL").map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: VFRAME_TEST_MODEL does not name a model file");
+            return;
+        };
+        let mut bytes = std::fs::read(&path).unwrap();
+        let d = std::env::temp_dir().join(format!("vframe-engine-nan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for b in bytes.iter_mut().skip(64).take(4096) {
+            *b = 0xFF;
+        }
+        let bad = d.join("nan.bin");
+        std::fs::write(&bad, &bytes).unwrap();
+        let started = std::time::Instant::now();
+        let mut e = Engine::load(&bad).expect("a model with a damaged filterbank still loads");
+        let err = e.check_usable(2).expect_err("a damaged model must fail the check");
+        assert!(err.contains("gives no usable output (not a number)"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        drop(e);
+        std::fs::remove_dir_all(&d).unwrap();
+        Engine::load(&path).unwrap().check_usable(2).expect("an intact model passes the check");
     }
 }

@@ -25,6 +25,16 @@ use std::process::{Command, Stdio};
 
 const REAL_ENGINE: bool = cfg!(feature = "transcribe");
 
+/// The real-engine tests run one at a time. Each run puts several busy threads on every core, so
+/// letting the test harness run them side by side on a small machine (a 4-vCPU CI runner) makes
+/// them fight for the cores and take several times longer, and nothing they check needs overlap.
+static ONE_ENGINE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_engine_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    // a test that failed while holding it must not fail every test after it
+    ONE_ENGINE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ------------------------------------------------------------------------------------ stubs
 
 const STUB_FFPROBE: &str = r#"#!/bin/sh
@@ -738,6 +748,7 @@ fn real_a_spoken_phrase_is_transcribed_with_times_in_the_video() {
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     let Some(model) = approved_model_file() else { return };
     case(|cx| {
         let fx = Fx::new(cx);
@@ -762,6 +773,7 @@ fn real_silence_is_a_refusal_that_writes_no_transcript() {
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     let Some(model) = approved_model_file() else { return };
     case(|cx| {
         let fx = Fx::new(cx);
@@ -779,6 +791,7 @@ fn real_an_unknown_language_is_refused_before_anything_is_written() {
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     case(|cx| {
         let fx = Fx::new(cx);
         let m = fx.model();
@@ -796,6 +809,7 @@ fn real_a_corrupt_or_foreign_model_file_is_refused_loudly() {
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     let Some(model) = approved_model_file() else { return };
     case(|cx| {
         let fx = Fx::new(cx);
@@ -814,11 +828,17 @@ fn real_a_corrupt_or_foreign_model_file_is_refused_loudly() {
             fail(&r, "cannot load the speech model");
             assert!(r.stderr_str().contains("No transcript was written"), "{}", r.stderr_str());
         }
-        // a damaged but loadable model must not produce a half transcript: it either loads and
-        // makes a complete one, or fails; there is never a transcript file after a failure
+        // a damaged model that still loads (its mel filters overwritten, so the engine computes
+        // nothing but NaN) is refused quickly and loudly: it is never decoded, and no transcript
+        // is written
+        let started = std::time::Instant::now();
         let r = real_run(&fx, &video, &mangled, &[]);
-        let any_transcript = fs::read_dir(cx.scratch.path("out/clip")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("transcript"));
-        assert_eq!(r.code == Some(0), any_transcript, "exit {:?}: {}", r.code, r.stderr_str());
+        let took = started.elapsed();
+        fail(&r, "the speech model gives no usable output (not a number): the file is damaged");
+        assert!(r.stderr_str().contains("No transcript was written"), "{}", r.stderr_str());
+        assert!(!r.stderr_str().contains("detected language: nl"), "{}", r.stderr_str());
+        assert!(took < std::time::Duration::from_secs(60), "the damaged model took {took:?} to refuse");
+        no_transcript(cx);
     });
 }
 
@@ -837,6 +857,7 @@ fn real_the_language_heard_is_said_and_a_polish_phrase_is_transcribed_in_polish(
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     let Some(model) = approved_model_file() else { return };
     case(|cx| {
         let fx = Fx::new(cx);
@@ -867,6 +888,7 @@ fn real_english_audio_named_as_polish_is_refused_and_writes_no_transcript() {
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     let Some(model) = approved_model_file() else { return };
     case(|cx| {
         let fx = Fx::new(cx);
@@ -912,6 +934,7 @@ fn real_a_recording_that_switches_language_is_never_refused_for_someone_who_name
     if !REAL_ENGINE {
         return;
     }
+    let _one = one_engine_at_a_time();
     let Some(model) = approved_model_file() else { return };
     case(|cx| {
         let fx = Fx::new(cx);

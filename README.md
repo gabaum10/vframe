@@ -283,7 +283,7 @@ The transcript is `out/talk/transcript-0.000-<duration>.txt` and `.srt` (with th
 It fails loudly and never leaves a partial or empty transcript behind. Each of these is an exit status of `1`, a `vframe: ...` message on stderr, and no transcript file:
 
 - **No model installed.** The message names the path it looked at and gives the exact install command (nothing is fetched as a side effect).
-- **A bad model.** A model path you gave that does not exist, a corrupt or cut-short model file, or a file that is not a whisper.cpp model.
+- **A bad model.** A model path you gave that does not exist, a corrupt or cut-short model file, a damaged one that still loads but computes not-a-number values (it is refused in seconds, before any decoding), or a file that is not a whisper.cpp model.
 - **Nothing to decode.** `ffmpeg` or `ffprobe` missing, or a video with no audio stream (refused before anything is written).
 - **The wrong CPU.** A CPU without the features above (refused before anything is written).
 - **No speech.** A span that is silent or in which no speech is recognized: an empty transcript is never written.

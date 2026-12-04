@@ -201,6 +201,7 @@ fn check_audio_stream(video: &[u8]) -> R<()> {
 /// failed write is ignored here, and a closed stdout ends the run at the next `say`.
 #[cfg(feature = "transcribe")]
 fn report_progress(percent: u32) {
+    let percent = percent.min(100);
     let _ = entry::write_stdout(format!("vframe: transcribing... {percent}%\n").as_bytes());
 }
 

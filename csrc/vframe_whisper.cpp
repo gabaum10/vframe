@@ -12,11 +12,13 @@
 //   vfw_lang_known   1 if a language code is one the engine knows, else 0
 //   vfw_is_multilingual   1 if the loaded model can detect and transcribe other languages than English
 //   vfw_detect    detect the spoken language of (the first 30 s of) the samples
+//   vfw_check     one encoder pass and one decoder step, to prove the model gives numbers (any model)
 //   vfw_run       transcribe 16 kHz mono float samples
 //   vfw_n_segments / vfw_segment   read the result
 //   vfw_free      release the model
 //   vfw_selftest_exception   proves a thrown C++ exception comes back as an error code
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +124,10 @@ void prepare_process() {
 #endif
 }
 
+// What a model that loads but computes nothing but NaN (a damaged file whose header still parses)
+// is called in every message about it.
+const char kUnusable[] = "the speech model gives no usable output (not a number): the file is damaged";
+
 typedef void (*progress_fn)(int percent);
 
 struct progress_state {
@@ -134,6 +140,8 @@ void on_progress(struct whisper_context *, struct whisper_state *, int progress,
     if (st == nullptr || st->fn == nullptr) {
         return;
     }
+    // The engine's own figure can stray outside 0..100 (seen: 273); what reaches the caller never does.
+    progress = progress < 0 ? 0 : (progress > 100 ? 100 : progress);
     if (progress >= st->last + 10 || (progress >= 100 && st->last < 100)) {
         st->last = progress;
         st->fn(progress);
@@ -233,6 +241,14 @@ int vfw_detect(vfw_ctx * h, const float * samples, int n_samples, int n_threads,
             put_error(err, errlen, why.empty() ? std::string("language detection failed (code ") + std::to_string(id) + ")" : why);
             return 1;
         }
+        // A damaged model can load and still compute only NaN, which whisper reports as a language
+        // with a nonsense probability. That is a refusal here, before anything is decoded.
+        for (float p : probs) {
+            if (!std::isfinite(p) || p < 0.0f || p > 1.0f + 1e-4f) {
+                put_error(err, errlen, kUnusable);
+                return 1;
+            }
+        }
         const char * code = whisper_lang_str(id);
         if (code == nullptr || strlen(code) >= toplen) {
             put_error(err, errlen, "language detection returned an unusable code");
@@ -240,6 +256,51 @@ int vfw_detect(vfw_ctx * h, const float * samples, int n_samples, int n_threads,
         }
         memcpy(top, code, strlen(code) + 1);
         *top_prob = probs[id];
+        return 0;
+    });
+}
+
+// Prove that the loaded model computes real numbers, whatever kind of model it is: one second of
+// a tone through the encoder and one step of the decoder, then every logit tested. This is the
+// same work language detection does (one 30 s encoder window and one decoder step), so it costs
+// the same, but it also covers a model that only knows English, which skips detection. A model
+// whose mel filters or weights were overwritten with non-finite floats still loads, and without
+// this check would run its whole decode, and the whole temperature fallback, on NaN.
+int vfw_check(vfw_ctx * h, int n_threads, char * err, size_t errlen) {
+    return guarded(err, errlen, [&]() -> int {
+        if (h == nullptr) {
+            put_error(err, errlen, "bad arguments");
+            return 3;
+        }
+        const int threads = n_threads > 0 ? n_threads : 1;
+        std::vector<float> tone(16000);
+        for (size_t i = 0; i < tone.size(); i++) {
+            tone[i] = 0.1f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+        }
+        take_last_error();
+        if (whisper_pcm_to_mel(h->ctx, tone.data(), static_cast<int>(tone.size()), threads) != 0 || whisper_encode(h->ctx, 0, threads) != 0) {
+            std::string why = take_last_error();
+            put_error(err, errlen, why.empty() ? std::string("the engine could not run the model on a test tone") : why);
+            return 1;
+        }
+        const whisper_token sot = whisper_token_sot(h->ctx);
+        if (whisper_decode(h->ctx, &sot, 1, 0, threads) != 0) {
+            std::string why = take_last_error();
+            put_error(err, errlen, why.empty() ? std::string("the engine could not run the model on a test tone") : why);
+            return 1;
+        }
+        const float * logits = whisper_get_logits(h->ctx);
+        const int n = whisper_n_vocab(h->ctx);
+        if (logits == nullptr || n <= 0) {
+            put_error(err, errlen, "the engine gave no output for a test tone");
+            return 1;
+        }
+        for (int i = 0; i < n; i++) {
+            if (!std::isfinite(logits[i])) {
+                put_error(err, errlen, kUnusable);
+                return 1;
+            }
+        }
         return 0;
     });
 }
