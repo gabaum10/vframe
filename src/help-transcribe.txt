@@ -1,0 +1,39 @@
+
+Transcription (speech to text, built into this vframe; nothing leaves your machine):
+  vframe frames <video> <start> <end> <every> --transcript [flags]
+                             Also write what is said between <start> and <end>
+  vframe model install [--from FILE]   Install the approved speech model
+  vframe model path                    Print where the model is installed
+  vframe model status                  Say whether it is installed and verified
+                                       (exit 0 if so, 1 if not)
+
+Flags (frames, with --transcript):
+  --transcript               Write the transcript of <start>..<end> next to the
+                             frames, as plain text and as SRT. Needs <end> after
+                             <start>, a video with an audio stream, and the model
+  --model PATH               Use this whisper.cpp ggml model file for this run
+  --language CODE            Spoken language, such as en or de (default: detect it;
+                             a model that only knows English always uses en)
+
+Transcript output:
+  <output_dir>/<video_stem>/transcript-<start>-<end>.txt    one line per segment
+  <output_dir>/<video_stem>/transcript-<start>-<end>.srt    with times
+  <start> and <end> are in seconds with 3 decimals, as in the frame directories,
+  and the SRT times are times in the video, not in the span.
+
+Transcription rules:
+  - The model is the first one named of: --model, VFRAME_WHISPER_MODEL, the
+    installed model (see vframe model path). A named file that is missing is an
+    error; vframe never falls back to the next one
+  - Nothing is downloaded unless you run vframe model install. That command runs
+    curl, fetches the one approved model, checks its SHA-256 and installs it only
+    if it matches. vframe model install --from FILE installs a copy you
+    downloaded yourself, after the same check
+  - A transcript is written only when it is complete: a failure, or a span with
+    no recognized speech, is an error and writes no transcript file. The frames
+    are still pulled first
+  - An engine that repeats itself (three identical segments in a row) is an
+    error and writes no transcript. A stretch of 15 seconds or more with sound
+    in it and no recognized speech is a warning on stderr, as is a span that
+    runs past the end of the audio; the transcript is still written
+  - The audio is decoded by ffmpeg through a pipe; no audio file is written

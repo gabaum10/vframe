@@ -1,0 +1,7 @@
+  - The speech engine is the whisper-cli program (whisper.cpp 1.9 or newer)
+    on your PATH, or the one named by VFRAME_WHISPER_CLI. vframe feeds it the
+    audio through a pipe
+
+Environment (transcription):
+  VFRAME_WHISPER_MODEL       Path to a whisper.cpp ggml model file
+  VFRAME_WHISPER_CLI         The whisper-cli program to run (default: whisper-cli)

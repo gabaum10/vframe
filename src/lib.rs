@@ -15,11 +15,22 @@ mod entry;
 mod errno;
 mod fsx;
 mod sh;
+#[cfg(has_transcribe)]
+mod transcribe;
 
 use std::ffi::OsString;
 
 /// The text `vframe help` prints.
+#[cfg(not(has_transcribe))]
 pub const HELP: &str = include_str!("help.txt");
+
+/// The text `vframe help` prints. This build has transcription, so the help ends with its section.
+#[cfg(feature = "transcribe")]
+pub const HELP: &str = concat!(include_str!("help.txt"), include_str!("help-transcribe.txt"), include_str!("help-embedded.txt"));
+
+/// As above, for the build whose speech engine is the `whisper-cli` program.
+#[cfg(all(feature = "transcribe-external", not(feature = "transcribe")))]
+pub const HELP: &str = concat!(include_str!("help.txt"), include_str!("help-transcribe.txt"), include_str!("help-external.txt"));
 
 /// Run the tool with `args` (everything after the program name) and return the process exit status.
 /// It sets the process umask to 077 and ignores SIGPIPE, for the whole process, before doing

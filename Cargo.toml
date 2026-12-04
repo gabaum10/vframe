@@ -1,12 +1,13 @@
 [package]
 name = "vframe"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
 description = "Extract still frames from video at timestamps or intervals, with optional band crops and sharpening (drives ffmpeg)"
 license = "MIT"
 readme = "README.md"
 publish = false
+build = "build.rs"
 
 [lib]
 name = "vframe"
@@ -15,6 +16,19 @@ path = "src/lib.rs"
 [[bin]]
 name = "vframe"
 path = "src/main.rs"
+
+[features]
+# Speech-to-text (`--transcript`, `vframe model`). Both features are off by default, so a plain
+# `cargo build` has no C or C++ in it.
+#
+# `transcribe`: the whisper.cpp speech engine is compiled into the binary (needs a C and C++
+# compiler to build).
+transcribe = []
+# `transcribe-external`: the same command line and checks, but the engine is the `whisper-cli`
+# program, run as a subprocess (no C or C++ in the build; `whisper-cli` is a run-time need).
+# If both are on, the built-in engine is used. This one is a development and test engine (the
+# tests drive a whole run with a stand-in program); no release is built with it.
+transcribe-external = []
 
 [dependencies]
 

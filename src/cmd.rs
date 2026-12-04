@@ -27,14 +27,14 @@ use crate::{awk, entry, fsx, sh, HELP};
 const SOURCE_RECORD: &[u8] = b".vframe-source";
 
 /// `Err(status)` means the message has been written and the process should exit with `status`.
-type R<T> = Result<T, i32>;
+pub(crate) type R<T> = Result<T, i32>;
 
-fn cat(parts: &[&[u8]]) -> B {
+pub(crate) fn cat(parts: &[&[u8]]) -> B {
     parts.concat()
 }
 
 /// `die`: `vframe: <msg>` on stderr, exit 1.
-fn die<T>(msg: &[u8]) -> R<T> {
+pub(crate) fn die<T>(msg: &[u8]) -> R<T> {
     let mut v = b"vframe: ".to_vec();
     v.extend_from_slice(msg);
     v.push(b'\n');
@@ -43,7 +43,7 @@ fn die<T>(msg: &[u8]) -> R<T> {
 }
 
 /// A line the tool prints to stderr and carries on (warnings). `line` is the whole line.
-fn warn(line: &[u8]) {
+pub(crate) fn warn(line: &[u8]) {
     let mut v = line.to_vec();
     v.push(b'\n');
     entry::write_stderr(&v);
@@ -52,7 +52,7 @@ fn warn(line: &[u8]) {
 /// Progress on stdout. A closed pipe ends the run the way SIGPIPE ends a shell script. (A stdout
 /// closed before the process starts (`>&-`) cannot be told apart here: std reopens it as /dev/null
 /// at startup, so the run goes on and its progress lines go nowhere.)
-fn say(bytes: &[u8]) -> R<()> {
+pub(crate) fn say(bytes: &[u8]) -> R<()> {
     match entry::write_stdout(bytes) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(141),
@@ -69,7 +69,7 @@ fn tool_failed<T>(e: fsx::ToolError) -> R<T> {
     Err(e.status)
 }
 
-fn os(b: &[u8]) -> OsString {
+pub(crate) fn os(b: &[u8]) -> OsString {
     OsString::from_vec(b.to_vec())
 }
 
@@ -112,6 +112,8 @@ fn dispatch(argv: &[B]) -> R<()> {
         b"frame" => cmd_frame(&mut cfg, output_dir, rest),
         b"frames" => cmd_frames(&mut cfg, output_dir, rest),
         b"crop" => cmd_crop(&mut cfg, output_dir, rest),
+        #[cfg(has_transcribe)]
+        b"model" => crate::transcribe::cmd_model(rest),
         b"help" | b"-h" | b"--help" => usage(),
         _ => die(&cat(&[b"unknown command: ", cmd, b" (try: vframe help)"])),
     }
@@ -125,7 +127,7 @@ fn usage() -> R<()> {
 
 /// `need FLAG VALUE`: a value-taking flag must be followed by a value that is non-empty and is not
 /// itself a flag.
-fn need(args: &[B], i: usize) -> R<()> {
+pub(crate) fn need(args: &[B], i: usize) -> R<()> {
     match args.get(i + 1) {
         Some(v) if !v.is_empty() && !v.starts_with(b"-") => Ok(()),
         _ => die(&cat(&[&args[i], b" needs a value"])),
@@ -414,7 +416,7 @@ fn create_record(rec: &[u8], src: &[u8]) -> bool {
 // ------------------------------------------------------------------------------ ffmpeg, ffprobe
 
 /// What a shell says when it cannot start a program: `vframe: <prog>: command not found`.
-fn spawn_failed(prog: &str, e: &std::io::Error) -> i32 {
+pub(crate) fn spawn_failed(prog: &str, e: &std::io::Error) -> i32 {
     let (what, code) = if e.kind() == std::io::ErrorKind::NotFound { ("command not found".to_string(), 127) } else { (e.raw_os_error().map_or_else(|| e.to_string(), strerror), 126) };
     warn(format!("vframe: {prog}: {what}").as_bytes());
     code
@@ -595,9 +597,15 @@ fn cmd_frame(cfg: &mut Cfg, mut output_dir: B, args: &[B]) -> R<()> {
 fn cmd_frames(cfg: &mut Cfg, mut output_dir: B, args: &[B]) -> R<()> {
     let mut positionals: Vec<B> = Vec::new();
     let mut bands = Bands::new();
+    #[cfg(has_transcribe)]
+    let mut transcript = crate::transcribe::Opts::default();
     let mut i = 0;
     while i < args.len() {
         if value_flag(cfg, &mut output_dir, args, &mut i)? || bands.flag(args, &mut i)? {
+            continue;
+        }
+        #[cfg(has_transcribe)]
+        if crate::transcribe::flag(&mut transcript, args, &mut i)? {
             continue;
         }
         let a = &args[i];
@@ -656,6 +664,10 @@ fn cmd_frames(cfg: &mut Cfg, mut output_dir: B, args: &[B]) -> R<()> {
         ]));
     }
 
+    // with --transcript, every refusal that can be known now comes before the first write
+    #[cfg(has_transcribe)]
+    let mut transcript_plan = crate::transcribe::preflight(&transcript, &video, &start_sec, &end_sec)?;
+
     claim_source(&parent(&first_outdir), &video)?;
     check_vfr(&video);
 
@@ -673,6 +685,12 @@ fn cmd_frames(cfg: &mut Cfg, mut output_dir: B, args: &[B]) -> R<()> {
         }
         count += 1;
         t = awk::fmt3(awk::num(&t) + step);
+    }
+    #[cfg(has_transcribe)]
+    if let Some(plan) = transcript_plan.as_mut() {
+        for path in crate::transcribe::run(plan, &parent(&first_outdir))? {
+            say(&cat(&[b"vframe: transcript \xe2\x86\x92 ", std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()), b"\n"]))?;
+        }
     }
     say(&cat(&[format!("vframe: done \u{2014} {count} frames \u{2192} ").as_bytes(), &parent(&first_outdir), b"/\n"]))
 }
@@ -774,8 +792,14 @@ mod tests {
     #[test]
     fn the_help_text_is_the_expected_text() {
         assert!(HELP.starts_with("vframe \u{2014} video frame extraction tool\n\nUsage:\n"));
-        assert!(HELP.ends_with("  - Uses -accurate_seek for frame-honest timestamps\n"));
+        // the text of the build without transcription is the first 80 lines in either build
+        let base: String = HELP.lines().take(80).map(|l| format!("{l}\n")).collect();
+        assert!(base.ends_with("  - Uses -accurate_seek for frame-honest timestamps\n"));
+        assert_eq!(base, include_str!("help.txt"));
+        #[cfg(not(has_transcribe))]
         assert_eq!(HELP.lines().count(), 80);
+        #[cfg(has_transcribe)]
+        assert!(HELP.lines().skip(80).any(|l| l.starts_with("Transcription (speech to text")));
     }
 
     #[test]

@@ -12,6 +12,10 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  # The build image, by digest, not by tag: a tag can be moved. This is the multi-platform index of
+  # alpine:3.22, read from the registry on 2026-12-04 (see scripts/build-musl.sh for how to look one
+  # up again). The release workflow pins the same one.
+  ALPINE_IMAGE: alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
 jobs:
   linux:
@@ -78,3 +82,132 @@ jobs:
         env:
           VFRAME_SKIP_FFMPEG_TESTS: "1"
         run: cargo test --locked
+
+  vendored-engine:
+    name: ubuntu (vendored whisper.cpp is exactly upstream's release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare vendor/whisper.cpp with the release tarball
+        run: scripts/vendor-whisper.sh --check
+
+  transcribe-linux-musl:
+    name: ubuntu (transcription, static musl build in Alpine, engine tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the approved model, checked against the hash in the source
+        run: scripts/fetch-test-model.sh "$RUNNER_TEMP/model.bin"
+      - name: Test the musl build with the real engine
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          docker run --rm \
+            -v "$PWD":/build-src:ro \
+            -v "$RUNNER_TEMP/out":/out \
+            -v "$RUNNER_TEMP/model.bin":/model.bin:ro \
+            -e VFRAME_TEST_MODEL=/model.bin \
+            -e RUST_TOOLCHAIN=stable \
+            "$ALPINE_IMAGE" sh /build-src/scripts/build-musl.sh test
+
+  transcribe-linux-glibc:
+    name: ubuntu (transcription, built from source with the glibc toolchain, all tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ffmpeg and a text-to-speech program
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng
+      - name: Fetch the approved model, checked against the hash in the source
+        run: scripts/fetch-test-model.sh "$RUNNER_TEMP/model.bin"
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+      - name: Test
+        env:
+          VFRAME_TEST_MODEL: ${{ runner.temp }}/model.bin
+        run: cargo test --locked --release --features transcribe
+      # The whole-run cases that use a stand-in speech program (video-time offsets, --language, the
+      # silence gate, the no-speech filter, loops and gaps in the engine's output, the temporary files
+      # on failure) do nothing in a build with the real engine, so this build runs them.
+      - name: Test the shared transcription logic with the stand-in engine
+        env:
+          VFRAME_TEST_MODEL: ${{ runner.temp }}/model.bin
+        run: cargo test --locked --features transcribe-external
+      - name: Build without the feature, in its own directory, and compare no-flag behaviour
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/plain
+        run: |
+          cargo build --locked --release
+          scripts/compare-builds.sh "$CARGO_TARGET_DIR/release/vframe" target/release/vframe
+      - name: The build without the feature has no C or C++ in it
+        env:
+          PLAIN: ${{ runner.temp }}/plain
+        run: |
+          # cargo ran no compiler for it: its build directory holds no object file or library
+          if find "$PLAIN/release/build" \( -name '*.o' -o -name '*.a' \) | grep -q .; then
+            echo "the build without the feature produced C objects" >&2
+            exit 1
+          fi
+
+  transcribe-cpu-floor:
+    name: ubuntu (the engine's CPU floor does not touch the frame commands)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static Linux binary
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          docker run --rm -v "$PWD":/build-src:ro -v "$RUNNER_TEMP/out":/out -e RUST_TOOLCHAIN=stable "$ALPINE_IMAGE" sh /build-src/scripts/build-musl.sh build
+      - name: Install QEMU and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user ffmpeg
+      - name: Run it as older CPUs
+        run: scripts/check-cpu-floor.sh "$RUNNER_TEMP/out/vframe"
+
+  transcribe-macos:
+    name: macos (transcription, Apple Silicon, all tests)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ffmpeg and a text-to-speech program
+        run: brew install ffmpeg espeak-ng
+      - name: Fetch the approved model, checked against the hash in the source
+        run: scripts/fetch-test-model.sh "$RUNNER_TEMP/model.bin"
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+      - name: Test
+        env:
+          VFRAME_TEST_MODEL: ${{ runner.temp }}/model.bin
+        run: cargo test --locked --release --features transcribe
