@@ -104,12 +104,12 @@ fn tally(v: &[Stretch]) -> Vec<(&str, usize)> {
 }
 
 /// `en 0.000..30.000, pl 30.000..57.700`: the stretches in video time, neighbours with the same
-/// language joined.
+/// language joined when they touch (sampled stretches with unchecked audio between them stay apart).
 fn runs(v: &[Stretch], start_ms: u64) -> String {
     let mut out: Vec<(&str, u64, u64)> = Vec::new();
     for s in v {
         match out.last_mut() {
-            Some(l) if l.0 == s.code => l.2 = s.end_ms,
+            Some(l) if l.0 == s.code && l.2 == s.start_ms => l.2 = s.end_ms,
             _ => out.push((&s.code, s.start_ms, s.end_ms)),
         }
     }
@@ -258,6 +258,20 @@ mod tests {
         assert_eq!(d.lines[0], "vframe: detected language: en (64% to 67% sure; 2 stretches checked)");
         assert!(d.lines[1].starts_with("vframe: note: the language detection is not sure of this audio (64% to 67%)"), "{:?}", d.lines);
         assert_eq!(d.lines.len(), 2);
+        // the line is at 70%: exactly 0.7 is sure enough for no note, just under it is a note
+        assert_eq!(decide(&heard(vec![st(0, 30, "en", 0.7)]), None, "m", 0).lines.len(), 1);
+        assert_eq!(decide(&heard(vec![st(0, 30, "en", 0.69)]), None, "m", 0).lines.len(), 2);
+    }
+
+    #[test]
+    fn runs_join_only_stretches_that_touch() {
+        // 0..30 and 300..330 are both en, but nobody listened to what lies between them
+        let v = heard(vec![st(0, 30, "en", 0.9), st(300, 330, "en", 0.9), st(330, 360, "pl", 0.9)]);
+        let d = decide(&v, None, "m", 0);
+        assert_eq!(d.lines[0], "vframe: detected language: en 0.000..30.000, en 300.000..330.000, pl 330.000..360.000 (stretches of up to 30 s)");
+        // neighbours are still joined
+        let v = heard(vec![st(0, 30, "en", 0.9), st(30, 60, "en", 0.9), st(60, 90, "pl", 0.9)]);
+        assert_eq!(decide(&v, None, "m", 0).lines[0], "vframe: detected language: en 0.000..60.000, pl 60.000..90.000 (stretches of up to 30 s)");
     }
 
     #[test]
@@ -319,5 +333,8 @@ mod tests {
         let d = decide(&heard(vec![]), None, "m", 0);
         assert_eq!((d.language, d.refusal), (None, None));
         assert!(d.lines[0].starts_with("vframe: detected language: not detected (no stretch"), "{:?}", d.lines);
+        // a named language survives a result with nothing in it
+        let d = decide(&heard(vec![]), Some("pl"), "m", 0);
+        assert_eq!((d.language.as_deref(), d.refusal), (Some("pl"), None));
     }
 }

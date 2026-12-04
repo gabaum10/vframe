@@ -810,8 +810,8 @@ fn mixed_clip(dir: &Path) -> Option<PathBuf> {
     fs::create_dir_all(dir).unwrap();
     let parts = [
         ("en", "Good morning. Today the weather is very nice, so we are going for a walk in the park. At the shop we bought bread, milk, eggs and some fruit for dinner. The train to Boston leaves from platform two at nine o'clock in the morning."),
-        ("pl", "Dzień dobry. Dzisiaj jest bardzo ładna pogoda, więc idziemy na spacer do parku. W sklepie kupiliśmy chleb, mleko, jajka i trochę owoców na obiad. Pociąg do Krakowa odjeżdża z peronu drugiego o godzinie dziewiątej rano. Mój brat uczy się języka angielskiego i lubi czytać książki o historii."),
-        ("en", "Please close the door when you leave the house, because it is starting to rain. My brother is learning English and likes to read books about history. Thank you very much for your help today."),
+        ("pl", "Dzień dobry. Dzisiaj jest bardzo ładna pogoda, więc idziemy na spacer do parku. W sklepie kupiliśmy chleb, mleko, jajka i trochę owoców na obiad. Pociąg do Krakowa odjeżdża z peronu drugiego o godzinie dziewiątej rano. Muzeum jest otwarte od wtorku do niedzieli, od dziewiątej do siedemnastej."),
+        ("en", "Please close the door when you leave the house, because it is starting to rain. The museum is open from Tuesday to Sunday, from nine until five. Thank you very much for your help today."),
     ];
     let mut c = Command::new("ffmpeg");
     c.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=5:duration=58"]);
@@ -846,7 +846,8 @@ fn real_a_recording_that_switches_language_is_never_refused_for_someone_who_name
         // no language asked: a transcript of the whole recording, and a line saying what was heard
         let r = span(&[]);
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
-        assert!(r.stderr_str().contains("vframe: detected language: "), "{}", r.stderr_str());
+        // ... listening to both of its stretches, not only the first 30 seconds
+        assert!(r.stderr_str().contains("2 stretches checked") || r.stderr_str().contains("(stretches of up to 30 s)"), "{}", r.stderr_str());
         let srt = fs::read_to_string(stem.join("transcript-0.000-57.500.srt")).unwrap();
         let last_end = srt.lines().filter(|l| l.contains(" --> ")).last().and_then(|l| l.split(" --> ").nth(1)).unwrap().to_string();
         assert!(last_end.starts_with("00:00:5"), "the transcript stops at {last_end}: {srt}");
@@ -855,6 +856,15 @@ fn real_a_recording_that_switches_language_is_never_refused_for_someone_who_name
         assert_eq!(r.code, Some(0), "{}", r.stderr_str());
         let txt = fs::read_to_string(stem.join("transcript-0.000-57.500.txt")).unwrap().to_lowercase();
         assert!(txt.contains("weather") && txt.contains("train"), "transcript was {txt:?}");
+        // the run uses the language decided from the stretches, not the engine's guess from its
+        // first 30 s: this span starts in Polish, and English was asked for
+        fs::remove_dir_all(cx.scratch.path("out")).unwrap();
+        let (v, o) = (video.to_str().unwrap(), fx.out.to_str().unwrap());
+        let r = fx.cx.cmd().args(["frames", v, "17", "57.5", "1000000", "-o", o, "--transcript", "--model", model.to_str().unwrap(), "--language", "en"].iter().map(OsString::from)).env("LC_ALL", "C").cwd(fx.cx.scratch.root()).timeout(std::time::Duration::from_secs(600)).run();
+        assert_eq!(r.code, Some(0), "{}", r.stderr_str());
+        assert!(r.stderr_str().contains("1 of 2 checked stretches do not sound like en"), "{}", r.stderr_str());
+        let txt = fs::read_to_string(stem.join("transcript-17.000-57.500.txt")).unwrap().to_lowercase();
+        assert!(txt.contains("thank you") || txt.contains("door"), "transcript was {txt:?}");
         // naming Polish: either the engine hears Polish somewhere and the run goes on, or it is
         // refused with its reason and no transcript; never an empty or partial transcript
         fs::remove_dir_all(cx.scratch.path("out")).unwrap();
