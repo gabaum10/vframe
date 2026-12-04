@@ -219,7 +219,7 @@ fn a_missing_model_names_the_path_and_the_install_command_and_fetches_nothing() 
         let r = fx.transcribe(&[]).run();
         fail(&r, "no speech model is installed");
         let err = r.stderr_str();
-        assert!(err.contains(".local/share/vframe/models/"), "{err}");
+        assert!(err.contains(&format!("{MODEL_DIR_UNDER_HOME}/")), "{err}");
         assert!(err.contains("vframe model install") && err.contains("--from FILE"), "{err}");
         assert!(!fx.out.exists(), "a refusal wrote the output directory");
         assert!(!fx.log().contains("curl"), "something was fetched:\n{}", fx.log());
@@ -446,8 +446,14 @@ fn approved_model_file() -> Option<PathBuf> {
     }
 }
 
+/// Where the per-user model directory sits under $HOME on this platform (no XDG_DATA_HOME in the tests).
+#[cfg(target_os = "macos")]
+const MODEL_DIR_UNDER_HOME: &str = "Library/Application Support/vframe/models";
+#[cfg(not(target_os = "macos"))]
+const MODEL_DIR_UNDER_HOME: &str = ".local/share/vframe/models";
+
 fn model_dir(fx: &Fx) -> PathBuf {
-    fx.cx.scratch.path("home/.local/share/vframe/models")
+    fx.cx.scratch.path(&format!("home/{MODEL_DIR_UNDER_HOME}"))
 }
 
 #[test]
@@ -457,15 +463,19 @@ fn model_path_and_status_say_where_and_whether() {
         let r = fx.vf(&["model", "path"]).run();
         assert_eq!(r.code, Some(0));
         let line = r.stdout_str();
-        assert!(line.trim_end().ends_with(&format!(".local/share/vframe/models/{}", vframe_model_file())), "{line}");
+        assert!(line.trim_end().ends_with(&format!("{MODEL_DIR_UNDER_HOME}/{}", vframe_model_file())), "{line}");
         assert!(!model_dir(&fx).exists(), "`model path` created the directory");
         let r = fx.vf(&["model", "status"]).run();
         assert_eq!(r.code, Some(1));
         assert!(r.stdout_str().contains("not installed (run: vframe model install)"), "{}", r.stdout_str());
-        // XDG_DATA_HOME moves it
+        // XDG_DATA_HOME moves it on Linux; macOS ignores it
         let x = cx.scratch.path("xdg");
         let r = fx.vf(&["model", "path"]).env("XDG_DATA_HOME", &x).run();
-        assert!(r.stdout_str().starts_with(x.to_str().unwrap()), "{}", r.stdout_str());
+        if cfg!(target_os = "macos") {
+            assert!(!r.stdout_str().starts_with(x.to_str().unwrap()), "{}", r.stdout_str());
+        } else {
+            assert!(r.stdout_str().starts_with(x.to_str().unwrap()), "{}", r.stdout_str());
+        }
         // bad subcommands
         for a in [vec!["model"], vec!["model", "frob"], vec!["model", "path", "x"], vec!["model", "install", "--from"], vec!["model", "install", "x"], vec!["model", "install", "--from", "a", "b"]] {
             let r = fx.vf(&a).run();
